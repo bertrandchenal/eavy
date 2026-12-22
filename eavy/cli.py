@@ -16,6 +16,13 @@ from typing import Any
 DEFAULT_DB = Path(os.environ.get("EAVY_DB", "./.eavy/store.jsonl")).expanduser()
 VERSION = "0.1.0"
 
+# Datomic-style attribute keywords
+ATTR_IDENT = ":db/ident"
+ATTR_ENTITY_KIND = ":entity/kind"
+ATTR_SCHEMA_TYPE = ":schema/type"
+ATTR_SCHEMA_CARDINALITY = ":schema/cardinality"
+ATTR_SCHEMA_DOC = ":schema/doc"
+
 
 def parse_value(raw: str) -> Any:
     """Parse JSON literals when possible; fall back to the raw string."""
@@ -29,7 +36,7 @@ ATTR_RE = re.compile(r"^:[a-z0-9._-]+/[a-z0-9._-]+$")
 
 VALID_TYPES = {":type/str", ":type/int", ":type/float", ":type/bool", ":type/ref"}
 VALID_CARDINALITIES = {":cardinality/one", ":cardinality/many"}
-SCHEMA_ATTRS = {":schema/type", ":schema/cardinality", ":schema/doc"}
+SCHEMA_ATTRS = {ATTR_SCHEMA_TYPE, ATTR_SCHEMA_CARDINALITY, ATTR_SCHEMA_DOC}
 
 
 def check_type(schema_type: str | None, value: Any) -> None:
@@ -122,7 +129,7 @@ class Store:
         ident_map: dict[str, str] = {}
         active = self.get_active(as_of=as_of)
         for rec in active:
-            if rec.get("a") == ":db/ident" and isinstance(rec.get("v"), str):
+            if rec.get("a") == ATTR_IDENT and isinstance(rec.get("v"), str):
                 ident_map[rec["v"]] = str(rec["e"])
         return ident_map.get(token, token)
 
@@ -133,7 +140,7 @@ class Store:
         attr_to_eid: dict[str, str] = {}
         for rec in active:
             if (
-                rec["a"] == ":db/ident"
+                rec["a"] == ATTR_IDENT
                 and isinstance(rec["v"], str)
                 and rec["v"].startswith(":")
             ):
@@ -190,13 +197,13 @@ class Store:
         schema = self.get_schema(attr)
 
         # 1. Type Checking
-        check_type(schema.get(":schema/type"), value)
+        check_type(schema.get(ATTR_SCHEMA_TYPE), value)
 
         # 2. Cardinality Checking
         retractions = []
         if (
             not ignore_cardinality
-            and schema.get(":schema/cardinality") == ":cardinality/one"
+            and schema.get(ATTR_SCHEMA_CARDINALITY) == ":cardinality/one"
         ):
             active = self.get_active()
             current_val = next(
@@ -231,7 +238,7 @@ def cmd_schema_set(store: Store, args: argparse.Namespace) -> int:
     attr_to_eid: dict[str, str] = {}
     for rec in active:
         if (
-            rec["a"] == ":db/ident"
+            rec["a"] == ATTR_IDENT
             and isinstance(rec["v"], str)
             and rec["v"].startswith(":")
         ):
@@ -253,15 +260,15 @@ def cmd_schema_set(store: Store, args: argparse.Namespace) -> int:
 
     ops: list[tuple[str, str, str, Any]] = []
     if is_new:
-        ops.append(("+", eid, ":db/ident", attr))
+        ops.append(("+", eid, ATTR_IDENT, attr))
 
     updates: list[tuple[str, Any]] = []
     if args.type:
-        updates.append((":schema/type", args.type))
+        updates.append((ATTR_SCHEMA_TYPE, args.type))
     if args.cardinality:
-        updates.append((":schema/cardinality", args.cardinality))
+        updates.append((ATTR_SCHEMA_CARDINALITY, args.cardinality))
     if args.doc:
-        updates.append((":schema/doc", args.doc))
+        updates.append((ATTR_SCHEMA_DOC, args.doc))
 
     for s_attr, val in updates:
         if s_attr in current_schema and current_schema[s_attr] != val:
@@ -285,7 +292,7 @@ def cmd_schema_show(store: Store, args: argparse.Namespace) -> int:
     attr_to_eid: dict[str, str] = {}
     for rec in active:
         if (
-            rec["a"] == ":db/ident"
+            rec["a"] == ATTR_IDENT
             and isinstance(rec["v"], str)
             and rec["v"].startswith(":")
         ):
@@ -315,7 +322,7 @@ def cmd_schema_show(store: Store, args: argparse.Namespace) -> int:
             rec
             for rec in active
             if str(rec["e"]) in selected_eids
-            and (rec["a"] == ":db/ident" or rec["a"] in SCHEMA_ATTRS)
+            and (rec["a"] == ATTR_IDENT or rec["a"] in SCHEMA_ATTRS)
         ]
         emit_jsonl(schema_records)
     else:
@@ -442,10 +449,10 @@ def cmd_new(store: Store, args: argparse.Namespace) -> int:
         validated_attrs.append((attr, val))
 
     ops: list[tuple[str, str, str, Any]] = [
-        ("+", eid, ":entity/kind", args.kind),
+        ("+", eid, ATTR_ENTITY_KIND, args.kind),
     ]
     if args.ident:
-        ops.append(("+", eid, ":db/ident", args.ident))
+        ops.append(("+", eid, ATTR_IDENT, args.ident))
     for attr, value in validated_attrs:
         ops.append(("+", eid, attr, value))
 
