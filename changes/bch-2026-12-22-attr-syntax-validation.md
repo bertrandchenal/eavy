@@ -1,3 +1,12 @@
+---
+title: "Enforce :namespace/name attribute syntax on CLI arguments in eavy/cli.py"
+status: done
+author: bch
+agent: maki
+branch: main
+updated: 2026-12-22
+---
+
 # Task: Enforce `:namespace/name` attribute syntax on CLI arguments in `eavy/cli.py`
 
 ## Intent

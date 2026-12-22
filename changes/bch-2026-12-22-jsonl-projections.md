@@ -1,3 +1,11 @@
+---
+title: "Emit JSONL log-compatible projections under --json in eavy/cli.py"
+status: in-progress
+author: bch
+agent: maki
+branch: main
+updated: 2026-12-22
+---
 
 # Task: Emit JSONL log-compatible projections under `--json` in `eavy/cli.py`
 

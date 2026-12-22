@@ -1,3 +1,12 @@
+---
+title: "eavy Schema & Enforcement Spec"
+status: done
+author: bch
+agent: maki
+branch: main
+updated: 2026-12-22
+---
+
 # eavy Schema & Enforcement Spec (One-Pager)
 
 ## Goal

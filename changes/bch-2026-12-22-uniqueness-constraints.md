@@ -1,3 +1,12 @@
+---
+title: "eavy Uniqueness Constraints Spec"
+status: todo
+author: bch
+agent: maki
+branch: main
+updated: 2026-12-22
+---
+
 # eavy Uniqueness Constraints Spec (One-Pager)
 
 ## Goal
