@@ -8,8 +8,9 @@ import json
 import os
 import re
 import sys
+from collections.abc import Iterable
 from datetime import datetime, timezone
-from functools import cache
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,10 @@ ATTR_ENTITY_KIND = ":entity/kind"
 ATTR_SCHEMA_TYPE = ":schema/type"
 ATTR_SCHEMA_CARDINALITY = ":schema/cardinality"
 ATTR_SCHEMA_DOC = ":schema/doc"
+ATTR_RE = re.compile(r"^:[a-z0-9._-]+/[a-z0-9._-]+$")
+VALID_TYPES = {":type/str", ":type/int", ":type/float", ":type/bool", ":type/ref"}
+VALID_CARDINALITIES = {":cardinality/one", ":cardinality/many"}
+SCHEMA_ATTRS = {ATTR_SCHEMA_TYPE, ATTR_SCHEMA_CARDINALITY, ATTR_SCHEMA_DOC}
 
 
 def parse_value(raw: str) -> Any:
@@ -30,13 +35,6 @@ def parse_value(raw: str) -> Any:
         return json.loads(raw)
     except json.JSONDecodeError:
         return raw
-
-
-ATTR_RE = re.compile(r"^:[a-z0-9._-]+/[a-z0-9._-]+$")
-
-VALID_TYPES = {":type/str", ":type/int", ":type/float", ":type/bool", ":type/ref"}
-VALID_CARDINALITIES = {":cardinality/one", ":cardinality/many"}
-SCHEMA_ATTRS = {ATTR_SCHEMA_TYPE, ATTR_SCHEMA_CARDINALITY, ATTR_SCHEMA_DOC}
 
 
 def check_type(schema_type: str | None, value: Any) -> None:
@@ -74,117 +72,152 @@ def query_attr_type(raw: str) -> str:
     return attr_type(raw)
 
 
+def loaded(method):
+    """Decorator: ensure the Store is loaded before calling the method."""
+
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        self.load()
+        return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class Store:
-    """Encapsulate log loading and active record management."""
+    """In-memory view of the JSONL log (no @cache)."""
 
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, as_of: int | None = None):
         self.db_path = db_path
+        self._as_of = as_of                 # tx upper bound (None = latest)
+        self.records: list[dict[str, Any]] = []              # parsed records
+        self.active: dict[tuple[str, str, str], dict[str, Any]] = {}  # live triplets
+        self.ident_map: dict[str, str] = {}                 # :db/ident -> eid
+        self.schema_map: dict[str, dict[str, Any]] = {}     # eid -> schema defs
+        self.max_id: int = 0
+        self._loaded = False
 
-    @cache
-    def get_records(self) -> list[dict[str, Any]]:
-        """Read all transaction records from the JSONL store."""
-        if not self.db_path.exists():
-            return []
-        records: list[dict[str, Any]] = []
-        with self.db_path.open("r", encoding="utf-8") as fh:
-            for line_no, line in enumerate(fh, start=1):
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    records.append(json.loads(stripped))
-                except json.JSONDecodeError as exc:
-                    raise ValueError(
-                        f"Invalid JSON in {self.db_path}:{line_no}"
-                    ) from exc
-        return records
-
-    @cache
-    def get_active(self, as_of: int | None = None) -> list[dict[str, Any]]:
-        """Fold transaction records up to `as_of` into currently asserted log entries."""
-        active: dict[tuple[str, str, str], dict[str, Any]] = {}
-        for rec in self.get_records():
-            if as_of is not None and rec["tx"] > as_of:
+    def read(self, records: Iterable[dict[str, Any]]) -> None:
+        """Fold parsed records into the in-memory state (stop at `as_of`)."""
+        for rec in records:
+            if self._as_of is not None and rec["tx"] > self._as_of:
                 break
-            key = (
-                str(rec["e"]),
-                rec["a"],
-                json.dumps(rec["v"], sort_keys=True, separators=(",", ":")),
-            )
+            self._track_max_id(rec)
+            self.records.append(rec)
+            self._apply_active(rec)
+            self._apply_ident(rec)
+            self._apply_schema(rec)
+
+    def _track_max_id(self, rec: dict[str, Any]) -> None:
+        raw = str(rec.get("e", ""))
+        if raw.isdigit():
+            self.max_id = max(self.max_id, int(raw))
+
+    def _apply_active(self, rec: dict[str, Any]) -> None:
+        key = (
+            str(rec["e"]),
+            rec["a"],
+            json.dumps(rec["v"], sort_keys=True, separators=(",", ":")),
+        )
+        if rec["op"] == "+":
+            self.active[key] = {
+                "tx": rec["tx"],
+                "op": "+",
+                "e": str(rec["e"]),
+                "a": rec["a"],
+                "v": rec["v"],
+                "t": rec.get("t"),
+            }
+        elif rec["op"] == "-":
+            self.active.pop(key, None)
+
+    def _apply_ident(self, rec: dict[str, Any]) -> None:
+        if rec["a"] == ATTR_IDENT and isinstance(rec["v"], str):
+            ident, eid = rec["v"], str(rec["e"])
             if rec["op"] == "+":
-                active[key] = {
-                    "tx": rec["tx"],
-                    "op": "+",
-                    "e": str(rec["e"]),
-                    "a": rec["a"],
-                    "v": rec["v"],
-                    "t": rec.get("t"),
-                }
-            elif rec["op"] == "-":
-                active.pop(key, None)
-        return [active[k] for k in sorted(active)]
+                self.ident_map[ident] = eid
+            elif rec["op"] == "-" and self.ident_map.get(ident) == eid:
+                del self.ident_map[ident]
 
-    def resolve(self, token: str, as_of: int | None = None) -> str:
-        """Resolve a :db/ident alias to its canonical entity ID if present."""
-        ident_map: dict[str, str] = {}
-        active = self.get_active(as_of=as_of)
-        for rec in active:
-            if rec.get("a") == ATTR_IDENT and isinstance(rec.get("v"), str):
-                ident_map[rec["v"]] = str(rec["e"])
-        return ident_map.get(token, token)
-
-    def get_schema(self, attr: str, as_of: int | None = None) -> dict[str, Any]:
-        """Retrieve current schema definitions for a specific attribute."""
-        active = self.get_active(as_of=as_of)
-        eid_to_attr: dict[str, str] = {}
-        attr_to_eid: dict[str, str] = {}
-        for rec in active:
-            if (
-                rec["a"] == ATTR_IDENT
-                and isinstance(rec["v"], str)
-                and rec["v"].startswith(":")
-            ):
-                eid = str(rec["e"])
-                eid_to_attr[eid] = rec["v"]
-                attr_to_eid[rec["v"]] = eid
-
-        schema_map: dict[str, dict[str, Any]] = {}
-        for rec in active:
-            if rec["a"] not in SCHEMA_ATTRS:
-                continue
+    def _apply_schema(self, rec: dict[str, Any]) -> None:
+        if rec["a"] in SCHEMA_ATTRS:
             eid = str(rec["e"])
-            attr_name = eid_to_attr.get(eid, eid)
-            schema_map.setdefault(attr_name, {})[rec["a"]] = rec["v"]
+            if rec["op"] == "+":
+                self.schema_map.setdefault(eid, {})[rec["a"]] = rec["v"]
+            elif rec["op"] == "-":
+                defs = self.schema_map.get(eid)
+                if defs is not None and defs.get(rec["a"]) == rec["v"]:
+                    del defs[rec["a"]]
+                    if not defs:
+                        del self.schema_map[eid]
 
-        return dict(schema_map.get(attr, {}))
+    def load(self) -> None:
+        """Read the JSONL store once and fold it into memory."""
+        if self._loaded:
+            return
+        records: list[dict[str, Any]] = []
+        if self.db_path.exists():
+            with self.db_path.open("r", encoding="utf-8") as fh:
+                for line_no, line in enumerate(fh, start=1):
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        records.append(json.loads(stripped))
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(
+                            f"Invalid JSON in {self.db_path}:{line_no}"
+                        ) from exc
+        self.read(records)
+        self._loaded = True
 
+    @loaded
+    def get_records(self) -> list[dict[str, Any]]:
+        return self.records
+
+    @loaded
+    def as_of(self, tx: int) -> "Store":
+        """New Store replaying this instance's records up to `tx` (no re-read)."""
+        child = Store(self.db_path, as_of=tx)
+        child._loaded = True
+        child.read(self.records)
+        return child
+
+    @loaded
+    def get_active(self) -> list[dict[str, Any]]:
+        return [self.active[k] for k in sorted(self.active)]
+
+    @loaded
+    def resolve(self, token: str) -> str:
+        """Resolve a :db/ident alias to its canonical entity ID if present."""
+        return self.ident_map.get(token, token)
+
+    @loaded
+    def get_schema(self, attr: str) -> dict[str, Any]:
+        """Retrieve current schema definitions for a specific attribute."""
+        eid = self.ident_map.get(attr)
+        return dict(self.schema_map.get(eid, {})) if eid else {}
+
+    @loaded
     def next_id(self, start: int = 1) -> str:
         """Allocate the next numeric entity ID across the transaction log."""
-        max_id = start - 1
-        for rec in self.get_records():
-            raw_e = str(rec.get("e", ""))
-            if raw_e.isdigit():
-                max_id = max(max_id, int(raw_e))
-        return str(max_id + 1)
+        return str(max(self.max_id, start - 1) + 1)
 
+    @loaded
     def append_batch(
         self, ops: list[tuple[str, str, str, Any]]
     ) -> list[dict[str, Any]]:
         """Append multiple (+ / -) assertions under a single shared tx ID."""
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        records = self.get_records()
-        tx = (records[-1]["tx"] + 1) if records else 1
+        tx = (self.records[-1]["tx"] + 1) if self.records else 1
         t = datetime.now(timezone.utc).isoformat()
         entries = [
             {"tx": tx, "op": op, "e": entity, "a": attr, "v": value, "t": t}
             for op, entity, attr, value in ops
         ]
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self.db_path.open("a", encoding="utf-8") as fh:
             for entry in entries:
                 fh.write(json.dumps(entry, separators=(",", ":")) + "\n")
-        # Clear caches since the log on disk has changed
-        self.get_records.cache_clear()
-        self.get_active.cache_clear()
+        self.read(entries)  # fold new entries into in-memory state
         return entries
 
     def validate_triplet(
@@ -232,31 +265,10 @@ def cmd_schema_set(store: Store, args: argparse.Namespace) -> int:
         )
         return 2
 
-    # We need the mapping to see if it's new and find the EID
-    active = store.get_active()
-    eid_to_attr: dict[str, str] = {}
-    attr_to_eid: dict[str, str] = {}
-    for rec in active:
-        if (
-            rec["a"] == ATTR_IDENT
-            and isinstance(rec["v"], str)
-            and rec["v"].startswith(":")
-        ):
-            eid = str(rec["e"])
-            eid_to_attr[eid] = rec["v"]
-            attr_to_eid[rec["v"]] = eid
-
-    schema_map: dict[str, dict[str, Any]] = {}
-    for rec in active:
-        if rec["a"] not in SCHEMA_ATTRS:
-            continue
-        eid = str(rec["e"])
-        attr_name = eid_to_attr.get(eid, eid)
-        schema_map.setdefault(attr_name, {})[rec["a"]] = rec["v"]
-
-    is_new = attr not in attr_to_eid
-    eid = attr_to_eid.get(attr) or store.next_id()
-    current_schema = schema_map.get(attr, {})
+    store.load()
+    is_new = attr not in store.ident_map
+    eid = store.ident_map.get(attr) or store.next_id()
+    current_schema = store.get_schema(attr)
 
     ops: list[tuple[str, str, str, Any]] = []
     if is_new:
@@ -285,39 +297,26 @@ def cmd_schema_set(store: Store, args: argparse.Namespace) -> int:
 
 
 def cmd_schema_show(store: Store, args: argparse.Namespace) -> int:
-    active = store.get_active(as_of=args.as_of)
+    if args.as_of is not None:
+        store = store.as_of(args.as_of)
+    store.load()
 
-    # We need a full index to find which EIDs are schema-related
-    eid_to_attr: dict[str, str] = {}
-    attr_to_eid: dict[str, str] = {}
-    for rec in active:
-        if (
-            rec["a"] == ATTR_IDENT
-            and isinstance(rec["v"], str)
-            and rec["v"].startswith(":")
-        ):
-            eid = str(rec["e"])
-            eid_to_attr[eid] = rec["v"]
-            attr_to_eid[rec["v"]] = eid
-
-    schema_map: dict[str, dict[str, Any]] = {}
-    for rec in active:
-        if rec["a"] not in SCHEMA_ATTRS:
-            continue
-        eid = str(rec["e"])
-        attr_name = eid_to_attr.get(eid, eid)
-        schema_map.setdefault(attr_name, {})[rec["a"]] = rec["v"]
+    # eid -> attribute keyword (invert ident_map, attribute keywords only)
+    eid_to_attr: dict[str, str] = {
+        eid: ident for ident, eid in store.ident_map.items() if ident.startswith(":")
+    }
 
     results = []
     selected_eids: set[str] = set()
-    for attr, defs in sorted(schema_map.items()):
+    for eid, defs in store.schema_map.items():
+        attr = eid_to_attr.get(eid, eid)
         if args.namespace and not attr.startswith(f":{args.namespace}/"):
             continue
         results.append({"attr": attr, **defs})
-        if attr in attr_to_eid:
-            selected_eids.add(attr_to_eid[attr])
+        selected_eids.add(eid)
 
     if getattr(args, "json", False):
+        active = store.get_active()
         schema_records = [
             rec
             for rec in active
@@ -326,7 +325,7 @@ def cmd_schema_show(store: Store, args: argparse.Namespace) -> int:
         ]
         emit_jsonl(schema_records)
     else:
-        for res in results:
+        for res in sorted(results, key=lambda r: r["attr"]):
             print(f"{res['attr']}: {res}")
     return 0
 
@@ -335,20 +334,6 @@ def emit_jsonl(records: list[dict[str, Any]]) -> None:
     """Emit log-compatible JSONL records (one JSON object per line)."""
     for rec in records:
         print(json.dumps(rec, separators=(",", ":")))
-
-
-def emit(payload: Any, as_json: bool) -> None:
-
-    if as_json:
-        print(json.dumps(payload, indent=2))
-    elif isinstance(payload, list):
-        for row in payload:
-            if isinstance(row, dict):
-                print(f"{row['e']}\t{row['a']}\t{json.dumps(row['v'])}")
-            else:
-                print(row)
-    else:
-        print(payload)
 
 
 def cmd_put(store: Store, args: argparse.Namespace) -> int:
@@ -376,10 +361,12 @@ def cmd_put(store: Store, args: argparse.Namespace) -> int:
 
 
 def cmd_get(store: Store, args: argparse.Namespace) -> int:
+    if args.as_of is not None:
+        store = store.as_of(args.as_of)
     entity = store.resolve(args.entity)
     rows = [
         rec
-        for rec in store.get_active(as_of=args.as_of)
+        for rec in store.get_active()
         if rec["e"] == entity and (args.attr is None or rec["a"] == args.attr)
     ]
 
@@ -405,6 +392,8 @@ def cmd_retract(store: Store, args: argparse.Namespace) -> int:
 
 
 def cmd_query(store: Store, args: argparse.Namespace) -> int:
+    if args.as_of is not None:
+        store = store.as_of(args.as_of)
     e_pat = args.entity
     a_pat = args.attr
     v_pat = args.value
@@ -414,7 +403,7 @@ def cmd_query(store: Store, args: argparse.Namespace) -> int:
         e_pat = store.resolve(e_pat)
 
     rows: list[dict[str, Any]] = []
-    for rec in store.get_active(as_of=args.as_of):
+    for rec in store.get_active():
         if e_pat != "?" and rec["e"] != e_pat:
             continue
         if a_pat != "?" and rec["a"] != a_pat:
