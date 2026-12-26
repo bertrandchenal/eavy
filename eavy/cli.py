@@ -368,7 +368,7 @@ def emit_facts(rows: list[Record], compact=False) -> None:
     for (ns, eid), items in sorted(groups.items(), key=fact_group_order):
         ref = f"{eid}:{ns}/" if ns else eid
         pairs = sep.join(
-            f"{k}={json.dumps(v)}" for k, v in sorted(items, key=lambda kv: kv[0])
+            f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in sorted(items, key=lambda kv: kv[0])
         )
         print(f"{ref}{sep}{pairs}")
 
@@ -614,8 +614,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_query = sub.add_parser(
         "query", help="Match active EAV triplets using '?' wildcards"
     )
-    p_query.add_argument("entity", help="entity ID or '?'")
-    p_query.add_argument("attr", type=query_attr_type, help="attribute or '?'")
+    p_query.add_argument("entity", nargs="?", default="?", help="entity ID or '?'")
+    p_query.add_argument(
+        "attr", type=query_attr_type, nargs="?", default="?", help="attribute or '?'"
+    )
 
     p_query.add_argument("value", nargs="?", default="?", help="value or '?'")
     p_query.add_argument(
