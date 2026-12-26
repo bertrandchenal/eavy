@@ -19,10 +19,10 @@ VERSION = "0.1.0"
 
 # Datomic-style attribute keywords
 ATTR_IDENT = ":db/ident"
-ATTR_ENTITY_KIND = ":entity/kind"
 ATTR_SCHEMA_TYPE = ":schema/type"
 ATTR_SCHEMA_CARDINALITY = ":schema/cardinality"
 ATTR_SCHEMA_DOC = ":schema/doc"
+ATTR_SCHEMA_ATTR = ":schema/attr"
 ATTR_RE = re.compile(r"^:[a-z0-9._-]+/[a-z0-9._-]+$")
 VALID_TYPES = {":type/str", ":type/int", ":type/float", ":type/bool", ":type/ref"}
 VALID_CARDINALITIES = {":cardinality/one", ":cardinality/many"}
@@ -93,6 +93,7 @@ class Store:
         self.active: dict[tuple[str, str, str], dict[str, Any]] = {}  # live triplets
         self.ident_map: dict[str, str] = {}                 # :db/ident -> eid
         self.schema_map: dict[str, dict[str, Any]] = {}     # eid -> schema defs
+        self.schema_attr_map: dict[str, str] = {}          # :schema/attr value -> eid
         self.max_id: int = 0
         self._loaded = False
 
@@ -104,8 +105,13 @@ class Store:
             self._track_max_id(rec)
             self.records.append(rec)
             self._apply_active(rec)
-            self._apply_ident(rec)
-            self._apply_schema(rec)
+            a = rec["a"]
+            if a == ATTR_IDENT:
+                self._apply_ident(rec)
+            elif a in SCHEMA_ATTRS:
+                self._apply_schema(rec)
+            elif a == ATTR_SCHEMA_ATTR:
+                self._apply_schema_attr(rec)
 
     def _track_max_id(self, rec: dict[str, Any]) -> None:
         raw = str(rec.get("e", ""))
@@ -131,7 +137,7 @@ class Store:
             self.active.pop(key, None)
 
     def _apply_ident(self, rec: dict[str, Any]) -> None:
-        if rec["a"] == ATTR_IDENT and isinstance(rec["v"], str):
+        if isinstance(rec["v"], str):
             ident, eid = rec["v"], str(rec["e"])
             if rec["op"] == "+":
                 self.ident_map[ident] = eid
@@ -139,16 +145,23 @@ class Store:
                 del self.ident_map[ident]
 
     def _apply_schema(self, rec: dict[str, Any]) -> None:
-        if rec["a"] in SCHEMA_ATTRS:
-            eid = str(rec["e"])
+        eid = str(rec["e"])
+        if rec["op"] == "+":
+            self.schema_map.setdefault(eid, {})[rec["a"]] = rec["v"]
+        elif rec["op"] == "-":
+            defs = self.schema_map.get(eid)
+            if defs is not None and defs.get(rec["a"]) == rec["v"]:
+                del defs[rec["a"]]
+                if not defs:
+                    del self.schema_map[eid]
+
+    def _apply_schema_attr(self, rec: dict[str, Any]) -> None:
+        if isinstance(rec["v"], str):
+            attr, eid = rec["v"], str(rec["e"])
             if rec["op"] == "+":
-                self.schema_map.setdefault(eid, {})[rec["a"]] = rec["v"]
-            elif rec["op"] == "-":
-                defs = self.schema_map.get(eid)
-                if defs is not None and defs.get(rec["a"]) == rec["v"]:
-                    del defs[rec["a"]]
-                    if not defs:
-                        del self.schema_map[eid]
+                self.schema_attr_map[attr] = eid
+            elif rec["op"] == "-" and self.schema_attr_map.get(attr) == eid:
+                del self.schema_attr_map[attr]
 
     def load(self) -> None:
         """Read the JSONL store once and fold it into memory."""
@@ -194,7 +207,7 @@ class Store:
     @loaded
     def get_schema(self, attr: str) -> dict[str, Any]:
         """Retrieve current schema definitions for a specific attribute."""
-        eid = self.ident_map.get(attr)
+        eid = self.schema_attr_map.get(attr)
         return dict(self.schema_map.get(eid, {})) if eid else {}
 
     @loaded
@@ -270,13 +283,13 @@ def cmd_schema_set(store: Store, args: argparse.Namespace) -> int:
         return 2
 
     store.load()
-    is_new = attr not in store.ident_map
-    eid = store.ident_map.get(attr) or store.next_id()
+    is_new = attr not in store.schema_attr_map
+    eid = store.schema_attr_map.get(attr) or store.next_id()
     current_schema = store.get_schema(attr)
 
     ops: list[tuple[str, str, str, Any]] = []
     if is_new:
-        ops.append(("+", eid, ATTR_IDENT, attr))
+        ops.append(("+", eid, ATTR_SCHEMA_ATTR, attr))
 
     updates: list[tuple[str, Any]] = []
     if args.type:
@@ -305,9 +318,9 @@ def cmd_schema_show(store: Store, args: argparse.Namespace) -> int:
         store = store.as_of(args.as_of)
     store.load()
 
-    # eid -> attribute keyword (invert ident_map, attribute keywords only)
+    # eid -> attribute keyword (from :schema/attr facts)
     eid_to_attr: dict[str, str] = {
-        eid: ident for ident, eid in store.ident_map.items() if ident.startswith(":")
+        eid: attr for attr, eid in store.schema_attr_map.items()
     }
 
     results = []
@@ -325,7 +338,7 @@ def cmd_schema_show(store: Store, args: argparse.Namespace) -> int:
             rec
             for rec in active
             if str(rec["e"]) in selected_eids
-            and (rec["a"] == ATTR_IDENT or rec["a"] in SCHEMA_ATTRS)
+            and (rec["a"] == ATTR_SCHEMA_ATTR or rec["a"] in SCHEMA_ATTRS)
         ]
         emit_jsonl(schema_records)
     else:
@@ -453,9 +466,18 @@ def cmd_query(store: Store, args: argparse.Namespace) -> int:
 
 def cmd_new(store: Store, args: argparse.Namespace) -> int:
     eid = store.next_id(start=args.start_id)
+    pairs = args.pairs
+
+    if len(pairs) % 2 != 0:
+        raise ValueError(
+            f"expected attr/value pairs, got an odd number of arguments ({len(pairs)})"
+        )
+    if not pairs:
+        raise ValueError("nothing to assert; provide attr/value pairs")
 
     validated_attrs: list[tuple[str, Any]] = []
-    for raw_attr, raw_val in args.attr:
+    for i in range(0, len(pairs), 2):
+        raw_attr, raw_val = pairs[i], pairs[i + 1]
         try:
             attr = attr_type(raw_attr)
         except argparse.ArgumentTypeError as exc:
@@ -468,11 +490,7 @@ def cmd_new(store: Store, args: argparse.Namespace) -> int:
         store.validate_triplet(eid, attr, val, ignore_cardinality=True)
         validated_attrs.append((attr, val))
 
-    ops: list[tuple[str, str, str, Any]] = [
-        ("+", eid, ATTR_ENTITY_KIND, args.kind),
-    ]
-    if args.ident:
-        ops.append(("+", eid, ATTR_IDENT, args.ident))
+    ops: list[tuple[str, str, str, Any]] = []
     for attr, value in validated_attrs:
         ops.append(("+", eid, attr, value))
 
@@ -481,8 +499,7 @@ def cmd_new(store: Store, args: argparse.Namespace) -> int:
     if args.json:
         emit_jsonl(entries)
     else:
-        ident_part = f" ({args.ident})" if args.ident else ""
-        print(f"tx={tx} id={eid} kind={args.kind}{ident_part}")
+        print(f"tx={tx} id={eid}")
     return 0
 
 
@@ -582,17 +599,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_new = sub.add_parser(
         "new", help="Allocate a new entity ID and assert initial facts"
     )
-    p_new.add_argument("kind", help="entity kind/type (e.g., user, org, note)")
     p_new.add_argument(
-        "--ident", default=None, help="optional :db/ident alias (e.g., user:ada)"
-    )
-    p_new.add_argument(
-        "--attr",
-        nargs=2,
-        action="append",
-        default=[],
-        metavar=("ATTR", "VALUE"),
-        help="initial attribute/value pair (repeatable)",
+        "pairs",
+        nargs="*",
+        metavar="ATTR VALUE",
+        help="attr/value pairs (alternating attribute and value); put options before the pairs",
     )
     p_new.add_argument(
         "--start-id", type=int, default=1, help="minimum numeric ID when DB is empty"
