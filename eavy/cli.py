@@ -382,12 +382,39 @@ def cmd_get(store: Store, args: argparse.Namespace) -> int:
 
 def cmd_retract(store: Store, args: argparse.Namespace) -> int:
     entity = store.resolve(args.entity)
-    value = parse_value(args.value)
-    entry = store.append_batch([("-", entity, args.attr, value)])[-1]
-    if args.json:
-        emit_jsonl([entry])
+    attr = args.attr
+    value = args.value
+
+    if attr is not None and value is not None:
+        # Retract a specific fact: (entity, attr, value)
+        parsed = parse_value(value)
+        v_key = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+        if (entity, attr, v_key) not in store.active:
+            print(
+                f"error: no active fact for entity={entity} attr={attr} value={value}",
+                file=sys.stderr,
+            )
+            return 2
+        ops = [("-", entity, attr, parsed)]
     else:
-        print(f"tx={entry['tx']} - {entry['e']} {entry['a']} {json.dumps(entry['v'])}")
+        # Retract all active facts matching (entity[, attr])
+        ops = [
+            ("-", rec["e"], rec["a"], rec["v"])
+            for rec in store.get_active()
+            if rec["e"] == entity and (attr is None or rec["a"] == attr)
+        ]
+        if not ops:
+            scope = f" entity={entity}" + (f" attr={attr}" if attr else "")
+            print(f"error: no active facts to retract for{scope}", file=sys.stderr)
+            return 2
+
+    entries = store.append_batch(ops)
+
+    if args.json:
+        emit_jsonl(entries)
+    else:
+        for entry in entries:
+            print(f"tx={entry['tx']} - {entry['e']} {entry['a']} {json.dumps(entry['v'])}")
     return 0
 
 
@@ -520,11 +547,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_get.set_defaults(func=cmd_get)
 
-    p_retract = sub.add_parser("retract", help="Retract an EAV triplet")
+    p_retract = sub.add_parser("retract", help="Retract EAV fact(s)")
     p_retract.add_argument("entity", help="entity ID")
-    p_retract.add_argument("attr", type=attr_type, help="attribute keyword")
-
-    p_retract.add_argument("value", help="JSON literal or string value to retract")
+    p_retract.add_argument(
+        "attr",
+        nargs="?",
+        type=attr_type,
+        help="attribute keyword; omit to retract all attributes",
+    )
+    p_retract.add_argument(
+        "value",
+        nargs="?",
+        help="JSON literal or string value; omit to retract all values for attr",
+    )
     p_retract.set_defaults(func=cmd_retract)
 
     p_query = sub.add_parser(

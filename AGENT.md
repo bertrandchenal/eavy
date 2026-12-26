@@ -6,17 +6,20 @@ change**. Do **not** maintain or edit any central index file
 
 ## Structure & Naming
 
-- `changes/<owner>-<YYYY-MM-DD>-<slug>.md` — one Markdown file per
-  change request, named `<owner>-<date>-<slug>`.
+- `changes/<YYYY-MM-DD>-<owner>-<slug>.md` — one Markdown file per
+  change request, named `<YYYY-MM-DD>-<owner>-<slug>`.
 - Use the `USER` environment variable as the default `<owner>` (and
   `author` in frontmatter) unless specified otherwise.
+- Small/minor changes that don't warrant their own dedicated file can be
+  noted in `changes/misc.md` (fixed name; a running list, not a per-change
+  file).
 
 To create a change, copy one of the examples below, rename it
-`<owner>-<YYYY-MM-DD>-<slug>.md`, and fill in the frontmatter.
+`<YYYY-MM-DD>-<owner>-<slug>.md`, and fill in the frontmatter.
 
 ## Examples
 
-### `changes/alice-2026-12-22-oauth-refresh.md`
+### `changes/2026-12-22-alice-oauth-refresh.md`
 
 ```markdown
 ---
@@ -34,7 +37,7 @@ Rotate refresh tokens on single-use endpoints.
 - [ ] Unit tests pass
 ```
 
-### `changes/bob-2026-12-22-csv-export-fix.md`
+### `changes/2026-12-22-bob-csv-export-fix.md`
 
 ```markdown
 ---
