@@ -19,14 +19,14 @@ VERSION = "0.1.0"
 
 # Datomic-style attribute keywords
 ATTR_IDENT = ":db/ident"
-ATTR_SCHEMA_TYPE = ":schema/type"
-ATTR_SCHEMA_CARDINALITY = ":schema/cardinality"
-ATTR_SCHEMA_DOC = ":schema/doc"
-ATTR_SCHEMA_ATTR = ":schema/attr"
+SCHEMA_TYPE = ":schema/type"
+SCHEMA_CARDINALITY = ":schema/cardinality"
+SCHEMA_DOC = ":schema/doc"
+SCHEMA_ATTR = ":schema/attr"
 ATTR_RE = re.compile(r"^:[a-z0-9._-]+/[a-z0-9._-]+$")
 VALID_TYPES = {":type/str", ":type/int", ":type/float", ":type/bool", ":type/ref"}
 VALID_CARDINALITIES = {":cardinality/one", ":cardinality/many"}
-SCHEMA_ATTRS = {ATTR_SCHEMA_TYPE, ATTR_SCHEMA_CARDINALITY, ATTR_SCHEMA_DOC}
+ALL_SCHEMA_ATTRS = {SCHEMA_TYPE, SCHEMA_CARDINALITY, SCHEMA_DOC, SCHEMA_ATTR}
 
 
 def parse_value(raw: str) -> Any:
@@ -92,26 +92,31 @@ class Store:
         self.records: list[dict[str, Any]] = []              # parsed records
         self.active: dict[tuple[str, str, str], dict[str, Any]] = {}  # live triplets
         self.ident_map: dict[str, str] = {}                 # :db/ident -> eid
-        self.schema_map: dict[str, dict[str, Any]] = {}     # eid -> schema defs
+        self.schema_map: dict[str, dict[str, Any]] = {}     # eid -> schema defs (incl. :schema/attr)
         self.schema_attr_map: dict[str, str] = {}          # :schema/attr value -> eid
         self.max_id: int = 0
         self._loaded = False
 
     def read(self, records: Iterable[dict[str, Any]]) -> None:
-        """Fold parsed records into the in-memory state (stop at `as_of`)."""
+        """Fold parsed records into the in-memory state (stop at `as_of`).
+
+        First pass builds `records`, `active` and `max_id`; second pass builds
+        the derived indexes from the net-active facts.
+        """
         for rec in records:
             if self._as_of is not None and rec["tx"] > self._as_of:
                 break
             self._track_max_id(rec)
             self.records.append(rec)
             self._apply_active(rec)
+        for rec in self.active.values():
             a = rec["a"]
             if a == ATTR_IDENT:
                 self._apply_ident(rec)
-            elif a in SCHEMA_ATTRS:
+            elif a in ALL_SCHEMA_ATTRS:
                 self._apply_schema(rec)
-            elif a == ATTR_SCHEMA_ATTR:
-                self._apply_schema_attr(rec)
+                if a == SCHEMA_ATTR:
+                    self._apply_schema_attr(rec)
 
     def _track_max_id(self, rec: dict[str, Any]) -> None:
         raw = str(rec.get("e", ""))
@@ -138,30 +143,15 @@ class Store:
 
     def _apply_ident(self, rec: dict[str, Any]) -> None:
         if isinstance(rec["v"], str):
-            ident, eid = rec["v"], str(rec["e"])
-            if rec["op"] == "+":
-                self.ident_map[ident] = eid
-            elif rec["op"] == "-" and self.ident_map.get(ident) == eid:
-                del self.ident_map[ident]
+            self.ident_map[rec["v"]] = str(rec["e"])
 
     def _apply_schema(self, rec: dict[str, Any]) -> None:
         eid = str(rec["e"])
-        if rec["op"] == "+":
-            self.schema_map.setdefault(eid, {})[rec["a"]] = rec["v"]
-        elif rec["op"] == "-":
-            defs = self.schema_map.get(eid)
-            if defs is not None and defs.get(rec["a"]) == rec["v"]:
-                del defs[rec["a"]]
-                if not defs:
-                    del self.schema_map[eid]
+        self.schema_map.setdefault(eid, {})[rec["a"]] = rec["v"]
 
     def _apply_schema_attr(self, rec: dict[str, Any]) -> None:
         if isinstance(rec["v"], str):
-            attr, eid = rec["v"], str(rec["e"])
-            if rec["op"] == "+":
-                self.schema_attr_map[attr] = eid
-            elif rec["op"] == "-" and self.schema_attr_map.get(attr) == eid:
-                del self.schema_attr_map[attr]
+            self.schema_attr_map[rec["v"]] = str(rec["e"])
 
     def load(self) -> None:
         """Read the JSONL store once and fold it into memory."""
@@ -197,7 +187,7 @@ class Store:
 
     @loaded
     def get_active(self) -> list[dict[str, Any]]:
-        return [self.active[k] for k in sorted(self.active)]
+        return list(self.active.values())
 
     @loaded
     def resolve(self, token: str) -> str:
@@ -247,13 +237,13 @@ class Store:
             )
 
         # 1. Type Checking
-        check_type(schema.get(ATTR_SCHEMA_TYPE), value)
+        check_type(schema.get(SCHEMA_TYPE), value)
 
         # 2. Cardinality Checking
         retractions = []
         if (
             not ignore_cardinality
-            and schema.get(ATTR_SCHEMA_CARDINALITY) == ":cardinality/one"
+            and schema.get(SCHEMA_CARDINALITY) == ":cardinality/one"
         ):
             active = self.get_active()
             current_val = next(
@@ -289,15 +279,15 @@ def cmd_schema_set(store: Store, args: argparse.Namespace) -> int:
 
     ops: list[tuple[str, str, str, Any]] = []
     if is_new:
-        ops.append(("+", eid, ATTR_SCHEMA_ATTR, attr))
+        ops.append(("+", eid, SCHEMA_ATTR, attr))
 
     updates: list[tuple[str, Any]] = []
     if args.type:
-        updates.append((ATTR_SCHEMA_TYPE, args.type))
+        updates.append((SCHEMA_TYPE, args.type))
     if args.cardinality:
-        updates.append((ATTR_SCHEMA_CARDINALITY, args.cardinality))
+        updates.append((SCHEMA_CARDINALITY, args.cardinality))
     if args.doc:
-        updates.append((ATTR_SCHEMA_DOC, args.doc))
+        updates.append((SCHEMA_DOC, args.doc))
 
     for s_attr, val in updates:
         if s_attr in current_schema and current_schema[s_attr] != val:
@@ -318,32 +308,22 @@ def cmd_schema_show(store: Store, args: argparse.Namespace) -> int:
         store = store.as_of(args.as_of)
     store.load()
 
-    # eid -> attribute keyword (from :schema/attr facts)
-    eid_to_attr: dict[str, str] = {
-        eid: attr for attr, eid in store.schema_attr_map.items()
-    }
-
-    results = []
-    selected_eids: set[str] = set()
+    schema_records = []
     for eid, defs in store.schema_map.items():
-        attr = eid_to_attr.get(eid, eid)
-        if args.namespace and not attr.startswith(f":{args.namespace}/"):
-            continue
-        results.append({"attr": attr, **defs})
-        selected_eids.add(eid)
+        if args.namespace:
+            defined = defs.get(SCHEMA_ATTR, "")
+            if not defined.startswith(f":{args.namespace}/"):
+                continue
+        for attr, value in defs.items():
+            key = (eid, attr, json.dumps(value, sort_keys=True, separators=(",", ":")))
+            rec = store.active.get(key)
+            if rec is not None:
+                schema_records.append(rec)
 
     if getattr(args, "json", False):
-        active = store.get_active()
-        schema_records = [
-            rec
-            for rec in active
-            if str(rec["e"]) in selected_eids
-            and (rec["a"] == ATTR_SCHEMA_ATTR or rec["a"] in SCHEMA_ATTRS)
-        ]
         emit_jsonl(schema_records)
     else:
-        for res in sorted(results, key=lambda r: r["attr"]):
-            print(f"{res['attr']}: {res}")
+        emit_facts(schema_records, args.compact)
     return 0
 
 
@@ -351,6 +331,38 @@ def emit_jsonl(records: list[dict[str, Any]]) -> None:
     """Emit log-compatible JSONL records (one JSON object per line)."""
     for rec in records:
         print(json.dumps(rec, separators=(",", ":")))
+
+
+def fact_group_order(item):
+    (ns, eid), _ = item
+    return (ns, (0, int(eid)) if eid.isdigit() else (1, eid))
+
+
+def emit_facts(rows: list[dict[str, Any]], compact=False) -> None:
+    """Print facts grouped by (namespace, entity): '<eid>:<ns>/  key=value ...'.
+
+    The namespace and key come from each row's attribute (':person/age' ->
+    ns='person', key='age'); the leading ':' is dropped. Entities have no kind
+    of their own, so a multi-namespace entity is split into one line per
+    namespace.
+    """
+    groups: dict[tuple[str, str], list[tuple[str, Any]]] = {}
+    for rec in rows:
+        a = rec["a"]
+        if a.startswith(":") and "/" in a:
+            ns, name = a.split("/", 1)
+            ns = ns.lstrip(":")
+        else:
+            ns, name = "", a
+        groups.setdefault((ns, rec["e"]), []).append((name, rec["v"]))
+
+    sep = "  " if compact else "\n  "
+    for (ns, eid), items in sorted(groups.items(), key=fact_group_order):
+        ref = f"{eid}:{ns}/" if ns else eid
+        pairs = sep.join(
+            f"{k}={json.dumps(v)}" for k, v in sorted(items, key=lambda kv: kv[0])
+        )
+        print(f"{ref}{sep}{pairs}")
 
 
 def cmd_put(store: Store, args: argparse.Namespace) -> int:
@@ -392,8 +404,7 @@ def cmd_get(store: Store, args: argparse.Namespace) -> int:
         return 0
     if not rows:
         return 1
-    for rec in rows:
-        print(f"{rec['a']}\t{json.dumps(rec['v'])}")
+    emit_facts(rows, args.compact)
     return 0
 
 
@@ -459,8 +470,7 @@ def cmd_query(store: Store, args: argparse.Namespace) -> int:
     if args.json:
         emit_jsonl(rows)
     else:
-        for rec in rows:
-            print(f"{rec['e']}\t{rec['a']}\t{json.dumps(rec['v'])}")
+        emit_facts(rows, args.compact)
     return 0
 
 
@@ -520,6 +530,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--json", action="store_true", help="emit machine-readable JSON output"
+    )
+    parser.add_argument(
+        "--compact", action="store_true", help="Compact output"
     )
 
     sub = parser.add_subparsers(dest="command", required=True)
