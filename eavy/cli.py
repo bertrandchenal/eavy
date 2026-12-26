@@ -10,7 +10,8 @@ import re
 import sys
 from collections.abc import Iterable
 from datetime import datetime, timezone
-from functools import wraps
+from functools import wraps, partial
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -83,6 +84,11 @@ def loaded(method):
     return wrapper
 
 
+def same_val(rec_a, rec_b):
+    serialize = partial(json.dumps, sort_keys=True, separators=(",", ":"))
+    return serialize(rec_a["v"]) == serialize(rec_b["v"])
+
+
 class Store:
     """In-memory view of the JSONL log (no @cache)."""
 
@@ -109,7 +115,7 @@ class Store:
             self._track_max_id(rec)
             self.records.append(rec)
             self._apply_active(rec)
-        for rec in self.active.values():
+        for rec in chain.from_iterable(self.active.values()):
             a = rec["a"]
             if a == ATTR_IDENT:
                 self._apply_ident(rec)
@@ -127,19 +133,13 @@ class Store:
         key = (
             str(rec["e"]),
             rec["a"],
-            json.dumps(rec["v"], sort_keys=True, separators=(",", ":")),
+            # json.dumps(rec["v"], sort_keys=True, separators=(",", ":")),
         )
         if rec["op"] == "+":
-            self.active[key] = {
-                "tx": rec["tx"],
-                "op": "+",
-                "e": str(rec["e"]),
-                "a": rec["a"],
-                "v": rec["v"],
-                "t": rec.get("t"),
-            }
+            self.active.setdefault(key, []).append(rec)
         elif rec["op"] == "-":
-            self.active.pop(key, None)
+            edited = [el for el in self.active[key] if not same_val(rec, el)]
+            self.active[key] = edited
 
     def _apply_ident(self, rec: dict[str, Any]) -> None:
         if isinstance(rec["v"], str):
@@ -187,7 +187,7 @@ class Store:
 
     @loaded
     def get_active(self) -> list[dict[str, Any]]:
-        return list(self.active.values())
+        return chain.from_iterable(self.active.values())
 
     @loaded
     def resolve(self, token: str) -> str:
@@ -314,11 +314,11 @@ def cmd_schema_show(store: Store, args: argparse.Namespace) -> int:
             defined = defs.get(SCHEMA_ATTR, "")
             if not defined.startswith(f":{args.namespace}/"):
                 continue
-        for attr, value in defs.items():
-            key = (eid, attr, json.dumps(value, sort_keys=True, separators=(",", ":")))
-            rec = store.active.get(key)
-            if rec is not None:
-                schema_records.append(rec)
+        for attr in defs:
+            key = (eid, attr)
+            recs = store.active.get(key)
+            if recs is not None:
+                schema_records.extend(recs)
 
     if getattr(args, "json", False):
         emit_jsonl(schema_records)
@@ -416,14 +416,21 @@ def cmd_retract(store: Store, args: argparse.Namespace) -> int:
     if attr is not None and value is not None:
         # Retract a specific fact: (entity, attr, value)
         parsed = parse_value(value)
-        v_key = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
-        if (entity, attr, v_key) not in store.active:
+        matches = store.active.get((entity, attr))
+        if not matches:
             print(
-                f"error: no active fact for entity={entity} attr={attr} value={value}",
+                f"error: no active fact for entity={entity} attr={attr}",
+                file=sys.stderr,
+            )
+            return 2
+        if not any(same_val(parsed, m) for m in matches):
+            print(
+                f"error: no active fact for value={value} where entity={entity} attr={attr}",
                 file=sys.stderr,
             )
             return 2
         ops = [("-", entity, attr, parsed)]
+
     else:
         # Retract all active facts matching (entity[, attr])
         ops = [
