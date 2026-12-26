@@ -15,6 +15,8 @@ from itertools import chain
 from pathlib import Path
 from typing import Any
 
+Record = dict[str, Any]
+
 DEFAULT_DB = Path(os.environ.get("EAVY_DB", "./.eavy/store.jsonl")).expanduser()
 VERSION = "0.1.0"
 
@@ -84,8 +86,10 @@ def loaded(method):
     return wrapper
 
 
+serialize = partial(json.dumps, sort_keys=True, separators=(",", ":"))
+
+
 def same_val(rec_a, rec_b):
-    serialize = partial(json.dumps, sort_keys=True, separators=(",", ":"))
     return serialize(rec_a["v"]) == serialize(rec_b["v"])
 
 
@@ -94,21 +98,26 @@ class Store:
 
     def __init__(self, db_path: Path, as_of: int | None = None):
         self.db_path = db_path
-        self._as_of = as_of                 # tx upper bound (None = latest)
-        self.records: list[dict[str, Any]] = []              # parsed records
-        self.active: dict[tuple[str, str, str], dict[str, Any]] = {}  # live triplets
-        self.ident_map: dict[str, str] = {}                 # :db/ident -> eid
-        self.schema_map: dict[str, dict[str, Any]] = {}     # eid -> schema defs (incl. :schema/attr)
-        self.schema_attr_map: dict[str, str] = {}          # :schema/attr value -> eid
+        self._as_of = as_of  # tx upper bound (None = latest)
+        self.records: list[Record] = []  # parsed records
+        self.active: dict[tuple[str, str], list[Record]] = {}  # live triplets
+        self.ident_map: dict[str, str] = {}  # :db/ident -> eid
+        self.schema_map: dict[str, Record] = (
+            {}
+        )  # eid -> schema defs (incl. :schema/attr)
+        self.schema_attr_map: dict[str, str] = {}  # :schema/attr value -> eid
         self.max_id: int = 0
         self._loaded = False
 
-    def read(self, records: Iterable[dict[str, Any]]) -> None:
+    def read(self, records: Iterable[Record]) -> None:
         """Fold parsed records into the in-memory state (stop at `as_of`).
 
         First pass builds `records`, `active` and `max_id`; second pass builds
         the derived indexes from the net-active facts.
         """
+        self.ident_map = {}
+        self.schema_map = {}
+        self.schema_attr_map = {}
         for rec in records:
             if self._as_of is not None and rec["tx"] > self._as_of:
                 break
@@ -124,32 +133,34 @@ class Store:
                 if a == SCHEMA_ATTR:
                     self._apply_schema_attr(rec)
 
-    def _track_max_id(self, rec: dict[str, Any]) -> None:
+    def _track_max_id(self, rec: Record) -> None:
         raw = str(rec.get("e", ""))
         if raw.isdigit():
             self.max_id = max(self.max_id, int(raw))
 
-    def _apply_active(self, rec: dict[str, Any]) -> None:
+    def _apply_active(self, rec: Record) -> None:
         key = (
             str(rec["e"]),
             rec["a"],
-            # json.dumps(rec["v"], sort_keys=True, separators=(",", ":")),
         )
         if rec["op"] == "+":
             self.active.setdefault(key, []).append(rec)
         elif rec["op"] == "-":
-            edited = [el for el in self.active[key] if not same_val(rec, el)]
-            self.active[key] = edited
+            edited = [el for el in self.active.get(key, []) if not same_val(rec, el)]
+            if edited:
+                self.active[key] = edited
+            else:
+                self.active.pop(key, None)
 
-    def _apply_ident(self, rec: dict[str, Any]) -> None:
+    def _apply_ident(self, rec: Record) -> None:
         if isinstance(rec["v"], str):
             self.ident_map[rec["v"]] = str(rec["e"])
 
-    def _apply_schema(self, rec: dict[str, Any]) -> None:
+    def _apply_schema(self, rec: Record) -> None:
         eid = str(rec["e"])
         self.schema_map.setdefault(eid, {})[rec["a"]] = rec["v"]
 
-    def _apply_schema_attr(self, rec: dict[str, Any]) -> None:
+    def _apply_schema_attr(self, rec: Record) -> None:
         if isinstance(rec["v"], str):
             self.schema_attr_map[rec["v"]] = str(rec["e"])
 
@@ -157,7 +168,7 @@ class Store:
         """Read the JSONL store once and fold it into memory."""
         if self._loaded:
             return
-        records: list[dict[str, Any]] = []
+        records: list[Record] = []
         if self.db_path.exists():
             with self.db_path.open("r", encoding="utf-8") as fh:
                 for line_no, line in enumerate(fh, start=1):
@@ -174,7 +185,7 @@ class Store:
         self._loaded = True
 
     @loaded
-    def get_records(self) -> list[dict[str, Any]]:
+    def get_records(self) -> list[Record]:
         return self.records
 
     @loaded
@@ -186,7 +197,7 @@ class Store:
         return child
 
     @loaded
-    def get_active(self) -> list[dict[str, Any]]:
+    def get_active(self) -> Iterable[Record]:
         return chain.from_iterable(self.active.values())
 
     @loaded
@@ -195,7 +206,7 @@ class Store:
         return self.ident_map.get(token, token)
 
     @loaded
-    def get_schema(self, attr: str) -> dict[str, Any]:
+    def get_schema(self, attr: str) -> Record:
         """Retrieve current schema definitions for a specific attribute."""
         eid = self.schema_attr_map.get(attr)
         return dict(self.schema_map.get(eid, {})) if eid else {}
@@ -208,7 +219,7 @@ class Store:
     @loaded
     def append_batch(
         self, ops: list[tuple[str, str, str, Any]]
-    ) -> list[dict[str, Any]]:
+    ) -> list[Record]:
         """Append multiple (+ / -) assertions under a single shared tx ID."""
         tx = (self.records[-1]["tx"] + 1) if self.records else 1
         t = datetime.now(timezone.utc).isoformat()
@@ -245,11 +256,8 @@ class Store:
             not ignore_cardinality
             and schema.get(SCHEMA_CARDINALITY) == ":cardinality/one"
         ):
-            active = self.get_active()
-            current_val = next(
-                (rec["v"] for rec in active if rec["e"] == entity and rec["a"] == attr),
-                None,
-            )
+            current_rec = self.active.get((entity, attr))
+            current_val = current_rec and current_rec[0]["v"]
             if current_val is not None and current_val != value:
                 retractions.append(("-", entity, attr, current_val))
 
@@ -327,7 +335,7 @@ def cmd_schema_show(store: Store, args: argparse.Namespace) -> int:
     return 0
 
 
-def emit_jsonl(records: list[dict[str, Any]]) -> None:
+def emit_jsonl(records: list[Record]) -> None:
     """Emit log-compatible JSONL records (one JSON object per line)."""
     for rec in records:
         print(json.dumps(rec, separators=(",", ":")))
@@ -338,7 +346,7 @@ def fact_group_order(item):
     return (ns, (0, int(eid)) if eid.isdigit() else (1, eid))
 
 
-def emit_facts(rows: list[dict[str, Any]], compact=False) -> None:
+def emit_facts(rows: list[Record], compact=False) -> None:
     """Print facts grouped by (namespace, entity): '<eid>:<ns>/  key=value ...'.
 
     The namespace and key come from each row's attribute (':person/age' ->
@@ -423,7 +431,7 @@ def cmd_retract(store: Store, args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-        if not any(same_val(parsed, m) for m in matches):
+        if not any(serialize(parsed) == serialize(m["v"]) for m in matches):
             print(
                 f"error: no active fact for value={value} where entity={entity} attr={attr}",
                 file=sys.stderr,
@@ -449,7 +457,9 @@ def cmd_retract(store: Store, args: argparse.Namespace) -> int:
         emit_jsonl(entries)
     else:
         for entry in entries:
-            print(f"tx={entry['tx']} - {entry['e']} {entry['a']} {json.dumps(entry['v'])}")
+            print(
+                f"tx={entry['tx']} - {entry['e']} {entry['a']} {json.dumps(entry['v'])}"
+            )
     return 0
 
 
@@ -464,7 +474,7 @@ def cmd_query(store: Store, args: argparse.Namespace) -> int:
     if e_pat != "?":
         e_pat = store.resolve(e_pat)
 
-    rows: list[dict[str, Any]] = []
+    rows: list[Record] = []
     for rec in store.get_active():
         if e_pat != "?" and rec["e"] != e_pat:
             continue
@@ -538,9 +548,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json", action="store_true", help="emit machine-readable JSON output"
     )
-    parser.add_argument(
-        "--compact", action="store_true", help="Compact output"
-    )
+    parser.add_argument("--compact", action="store_true", help="Compact output")
 
     sub = parser.add_subparsers(dest="command", required=True)
 
