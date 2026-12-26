@@ -228,6 +228,10 @@ class Store:
         Returns a list of required retractions.
         """
         schema = self.get_schema(attr)
+        if not schema:
+            raise ValueError(
+                f"attribute {attr!r} has no schema; define it first with 'schema set'"
+            )
 
         # 1. Type Checking
         check_type(schema.get(ATTR_SCHEMA_TYPE), value)
