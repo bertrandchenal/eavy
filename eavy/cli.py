@@ -8,8 +8,10 @@ import json
 import os
 import re
 import sys
+import urllib.parse
+import uuid
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from bisect import bisect_left, bisect_right, insort
 from functools import wraps, partial
 from itertools import chain
@@ -46,6 +48,45 @@ def is_builtin_attr(attr: str) -> bool:
     return attr.startswith(BUILTIN_NAMESPACES)
 
 
+def is_timestamp(v: Any) -> bool:
+    if not isinstance(v, str):
+        return False
+    try:
+        datetime.fromisoformat(v)
+        return True
+    except ValueError:
+        return False
+
+
+def is_date(v: Any) -> bool:
+    if not isinstance(v, str):
+        return False
+    try:
+        date.fromisoformat(v)
+        return True
+    except ValueError:
+        return False
+
+
+def is_uuid(v: Any) -> bool:
+    if not isinstance(v, str):
+        return False
+    try:
+        uuid.UUID(v)
+        return True
+    except ValueError:
+        return False
+
+
+def is_uri(v: Any) -> bool:
+    if not isinstance(v, str):
+        return False
+    try:
+        return bool(urllib.parse.urlparse(v).scheme)
+    except ValueError:
+        return False
+
+
 def check_type(schema_type: str | None, value: Any) -> None:
     """Enforce value matches the specified schema type."""
     if schema_type is None:
@@ -56,8 +97,11 @@ def check_type(schema_type: str | None, value: Any) -> None:
         ":type/float": lambda v: isinstance(v, (int, float))
         and not isinstance(v, bool),
         ":type/bool": lambda v: isinstance(v, bool),
-        ":type/ref": lambda v: isinstance(v, str)
-        or (isinstance(v, dict) and set(v.keys()) == {"ref"}),
+        ":type/ref": lambda v: isinstance(v, int) and not isinstance(v, bool),
+        ":type/timestamp": is_timestamp,
+        ":type/date": is_date,
+        ":type/uuid": is_uuid,
+        ":type/uri": is_uri,
     }
     if schema_type not in checks:
         return  # Ignore unknown types
@@ -210,6 +254,18 @@ class Store:
         raise ValueError(f"unknown entity {token!r}")
 
     @loaded
+    def resolve_ref(self, attr: str, value: Any) -> Any:
+        """Resolve a :type/ref value to an entity ID (int); pass through otherwise."""
+        schema = self.get_schema(attr)
+        if schema.get(SCHEMA_TYPE) != ":type/ref":
+            return value
+        if isinstance(value, str):
+            return self.resolve(value)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        raise ValueError(f"invalid ref value {value!r} for {attr!r}")
+
+    @loaded
     def schema_eid(self, attr: str) -> int | None:
         """Entity ID defining `attr`, or None if `attr` has no schema."""
         for eid in self.entities_for(SCHEMA_ATTR):
@@ -331,6 +387,7 @@ def cmd_put(store: Store, args: argparse.Namespace) -> int:
 
     try:
         entity = store.resolve(args.entity)
+        value = store.resolve_ref(attr, value)
         retractions = store.validate_triplet(entity, attr, value)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -383,7 +440,7 @@ def cmd_retract(store: Store, args: argparse.Namespace) -> int:
 
     if attr is not None and value is not None:
         # Retract a specific fact: (entity, attr, value)
-        parsed = parse_value(value)
+        parsed = store.resolve_ref(attr, parse_value(value))
         matches = store.active.get((entity, attr))
         if not matches:
             print(
@@ -479,7 +536,7 @@ def cmd_new(store: Store, args: argparse.Namespace) -> int:
         except argparse.ArgumentTypeError as exc:
             raise ValueError(str(exc)) from exc
 
-        val = parse_value(raw_val)
+        val = store.resolve_ref(attr, parse_value(raw_val))
 
         # Schema enforcement on initial attributes
         # For 'new', we ignore cardinality because it's a new entity.
