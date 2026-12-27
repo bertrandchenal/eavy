@@ -9,12 +9,17 @@ triplets of entity, attribute, and value.
 
 - **Append-only Log**: Every change is recorded as a new transaction
   in a JSONL file.
-- **Entity Resolution**: Entities are identified by numeric IDs, but
-  can be aliased using `:db/ident` (e.g., `person:ada`).
+- **Entity IDs**: Entities are identified by numeric IDs (`int`).
+  `:db/ident` aliases can be resolved with `query`
+  (e.g. `eavy query person-ada`).
 - **Strict Syntax**: All attributes must follow the `:namespace/name`
   format.
+- **Built-in Attributes**: `:schema/*` and `:db/*` are writable without
+  a schema. Every other attribute must have a schema before writing.
 - **Schema Enforcement**: Supports type checking and cardinality
-  constraints to ensure data integrity.
+  constraints. Schema is just data, stored as `:schema/attr`,
+  `:schema/type`, `:schema/cardinality` and `:schema/doc` facts.
+
 
 ## Installation
 
@@ -24,63 +29,142 @@ pip install .
 
 ## Usage
 
-### 1. Schema Management
-Define the "rules" for your attributes.
+Define schema
 
-#### Set Schema
-Define a type and cardinality for an attribute.
-```bash
-# Usage: eavy schema set <attr> [--type <type>] [--cardinality <cardinality>] [--doc <text>]
-eavy schema set :person/name --type :type/str --cardinality :cardinality/one --doc "Full name of the person"
+``` shell
+$ eavy new :schema/attr :person/name :schema/type :type/str :schema/cardinality :cardinality/one :schema/doc "Full name"
+tx=1 id=1
+$ eavy new :schema/attr :person/study :schema/type :type/str :schema/doc "Field of study"
+tx=2 id=2
+
+$ eavy query
+1:schema/
+  attr=":person/name"
+  cardinality=":cardinality/one"
+  doc="Full name"
+  type=":type/str"
+2:schema/
+  attr=":person/study"
+  doc="Field of study"
+  type=":type/str"
 ```
 
-#### Show Schema
-View the definition of an attribute.
-```bash
-# Usage: eavy schema show <attr> [--as-of <tx_id>]
-eavy schema show :person/name
+Add first record
+
+``` shell
+$ eavy new :person/name "Rosalind Franklin" :person/study Biolog :person/study Chemistry
+tx=3 id=3
+
+$ eavy get 3
+3:person/
+  name="Rosalind Franklin"
+  study="Biolog"
+  study="Chemistry"
 ```
 
-### 2. Data Manipulation
+Fix it
 
-#### New Entity
-Allocate a new numeric ID and assert initial facts.
-```bash
-# Usage: eavy new <kind> [--ident <alias>] [--attr <attr> <val> ... ]
-eavy new person --ident person:ada --attr :person/name "Ada Lovelace"
+``` shell
+$ eavy retract 3 :person/study Biolog
+tx=4 - 3 :person/study "Biolog"
+
+$ eavy get 3
+3:person/
+  name="Rosalind Franklin"
+  study="Chemistry"
+
+$ eavy put 3 :person/study  Biology
+tx=5 + 3 :person/study "Biology"
 ```
 
-#### Put (Assert)
-Add or update a triplet. If the attribute is `:cardinality/one`, the previous value is automatically retracted.
-```bash
-# Usage: eavy put <entity> <attr> <value>
-eavy put 1 :person/name "Augusta Ada Lovelace"
+Add second one
+
+``` shell
+$ eavy new :person/name "Ada Lovelace" :person/study Programming
+tx=6 id=4
 ```
 
-#### Retract
-Remove a specific value for an attribute.
-```bash
-# Usage: eavy retract <entity> <attr> <value>
-eavy retract 1 :person/name "Augusta Ada Lovelace"
+Add an alias
+
+``` shell
+$ eavy put 4 :db/ident ada
+tx=7 + 4 :db/ident "ada"
+
+$ eavy get ada
+4:db/
+  ident="ada"
+4:person/
+  name="Ada Lovelace"
+  study="Programming"
 ```
 
-### 3. Querying
+List all records
 
-#### Get
-Retrieve all active values for an entity, optionally filtered by attribute.
-```bash
-# Usage: eavy get <entity> [attr] [--as-of <tx_id>]
-eavy get 1 :person/name
+``` shell
+$ eavy query
+4:db/
+  ident="ada"
+3:person/
+  name="Rosalind Franklin"
+  study="Chemistry"
+  study="Biology"
+4:person/
+  name="Ada Lovelace"
+  study="Programming"
+1:schema/
+  attr=":person/name"
+  cardinality=":cardinality/one"
+  doc="Full name"
+  type=":type/str"
+2:schema/
+  attr=":person/study"
+  doc="Field of study"
+  type=":type/str"
 ```
 
-#### Query
-Match active triplets using `?` as a wildcard.
-```bash
-# Usage: eavy query <entity> <attr> [value] [--as-of <tx_id>]
-eavy query ? :person/name ?
+Query by entity
+
+``` shell
+$ eavy get 3
+3:person/
+  name="Rosalind Franklin"
+  study="Chemistry"
+  study="Biology"
 ```
+
+or
+
+``` shell
+$ eavy query 3
+3:person/
+  name="Rosalind Franklin"
+  study="Chemistry"
+  study="Biology"
+```
+
+Query by attr
+
+``` shell
+$ eavy query ? :person/study
+3:person/
+  study="Chemistry"
+  study="Biology"
+4:person/
+  study="Programming"
+```
+
+
+or by value
+
+``` shell
+$ eavy query ? ? Programming
+4:person/
+  study="Programming"
+```
+
 
 ## Options
-- `-d, --db`: Path to the store file (default: `./.eavy/store.jsonl`).
+- `-d, --db`: Path to the store file (default: `./.eavy/store.jsonl`, or `EAVY_DB`).
 - `--json`: Output results in machine-readable JSONL format.
+- `--compact`: Compact single-line output.
 - `-V, --version`: Show version.

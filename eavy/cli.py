@@ -29,9 +29,8 @@ SCHEMA_CARDINALITY = ":schema/cardinality"
 SCHEMA_DOC = ":schema/doc"
 SCHEMA_ATTR = ":schema/attr"
 ATTR_RE = re.compile(r"^:[a-z0-9._-]+/[a-z0-9._-]+$")
-VALID_TYPES = {":type/str", ":type/int", ":type/float", ":type/bool", ":type/ref"}
-VALID_CARDINALITIES = {":cardinality/one", ":cardinality/many"}
 ALL_SCHEMA_ATTRS = {SCHEMA_TYPE, SCHEMA_CARDINALITY, SCHEMA_DOC, SCHEMA_ATTR}
+BUILTIN_NAMESPACES = (":schema/", ":db/")
 
 
 def parse_value(raw: str) -> Any:
@@ -40,6 +39,11 @@ def parse_value(raw: str) -> Any:
         return json.loads(raw)
     except json.JSONDecodeError:
         return raw
+
+
+def is_builtin_attr(attr: str) -> bool:
+    """Built-in attributes (:schema/*, :db/*) are writable without a schema."""
+    return attr.startswith(BUILTIN_NAMESPACES)
 
 
 def check_type(schema_type: str | None, value: Any) -> None:
@@ -261,9 +265,10 @@ class Store:
         Returns a list of required retractions.
         """
         schema = self.get_schema(attr)
-        if not schema:
+        if not schema and not is_builtin_attr(attr):
             raise ValueError(
-                f"attribute {attr!r} has no schema; define it first with 'schema set'"
+                f"attribute {attr!r} has no schema; define it first with "
+                ":schema/attr and :schema/type facts"
             )
 
         # 1. Type Checking
@@ -281,77 +286,6 @@ class Store:
                 retractions.append(("-", entity, attr, current_val))
 
         return retractions
-
-
-def cmd_schema_set(store: Store, args: argparse.Namespace) -> int:
-    attr = args.attr
-
-    if args.type and args.type not in VALID_TYPES:
-        print(
-            f"Error: invalid type {args.type!r}. Must be one of {VALID_TYPES}",
-            file=sys.stderr,
-        )
-        return 2
-    if args.cardinality and args.cardinality not in VALID_CARDINALITIES:
-        print(
-            f"Error: invalid cardinality {args.cardinality!r}. Must be one of {VALID_CARDINALITIES}",
-            file=sys.stderr,
-        )
-        return 2
-
-    store.load()
-    eid = store.schema_eid(attr)
-    is_new = eid is None
-    if eid is None:
-        eid = store.next_id()
-    current_schema = store.get_schema(attr)
-
-    ops: list[tuple[str, str, str, Any]] = []
-    if is_new:
-        ops.append(("+", eid, SCHEMA_ATTR, attr))
-
-    updates: list[tuple[str, Any]] = []
-    if args.type:
-        updates.append((SCHEMA_TYPE, args.type))
-    if args.cardinality:
-        updates.append((SCHEMA_CARDINALITY, args.cardinality))
-    if args.doc:
-        updates.append((SCHEMA_DOC, args.doc))
-
-    for s_attr, val in updates:
-        if s_attr in current_schema and current_schema[s_attr] != val:
-            ops.append(("-", eid, s_attr, current_schema[s_attr]))
-        if current_schema.get(s_attr) != val or is_new:
-            ops.append(("+", eid, s_attr, val))
-
-    if ops:
-        store.append_batch(ops)
-        print(f"Schema updated for {attr} (e={eid})")
-    else:
-        print(f"Schema unchanged for {attr} (e={eid})")
-    return 0
-
-
-def cmd_schema_show(store: Store, args: argparse.Namespace) -> int:
-    if args.as_of is not None:
-        store = store.as_of(args.as_of)
-    store.load()
-
-    schema_records = []
-    for eid in store.entities_for(SCHEMA_ATTR):
-        defs = store.schema_defs(eid)
-        if args.namespace:
-            defined = defs.get(SCHEMA_ATTR, "")
-            if not defined.startswith(f":{args.namespace}/"):
-                continue
-        for attr in defs:
-            schema_records.extend(store.active.get((eid, attr), ()))
-
-    if getattr(args, "json", False):
-        emit_jsonl(schema_records)
-    else:
-        emit_facts(schema_records, args.compact)
-    return 0
 
 
 def emit_jsonl(records: list[Record]) -> None:
@@ -419,7 +353,7 @@ def cmd_put(store: Store, args: argparse.Namespace) -> int:
 def cmd_get(store: Store, args: argparse.Namespace) -> int:
     if args.as_of is not None:
         store = store.as_of(args.as_of)
-    entity = args.entity
+    entity = store.resolve(args.entity)
     rows = [
         rec
         for rec in store.get_active()
@@ -436,6 +370,7 @@ def cmd_get(store: Store, args: argparse.Namespace) -> int:
 
 
 def cmd_retract(store: Store, args: argparse.Namespace) -> int:
+    store.load()
     entity = args.entity
     attr = args.attr
     value = args.value
@@ -580,28 +515,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    # Schema commands
-    p_schema = sub.add_parser("schema", help="Manage database schema")
-    p_schema_sub = p_schema.add_subparsers(dest="schema_command", required=True)
-
-    p_schema_set = p_schema_sub.add_parser("set", help="Define an attribute's schema")
-    p_schema_set.add_argument(
-        "attr", type=attr_type, help="attribute keyword (e.g., :user/name)"
-    )
-    p_schema_set.add_argument("--type", choices=VALID_TYPES, help="expected type")
-    p_schema_set.add_argument(
-        "--cardinality", choices=VALID_CARDINALITIES, help="cardinality"
-    )
-    p_schema_set.add_argument("--doc", help="documentation string")
-    p_schema_set.set_defaults(func=cmd_schema_set)
-
-    p_schema_show = p_schema_sub.add_parser("show", help="Show attribute definitions")
-    p_schema_show.add_argument("namespace", nargs="?", help="filter by namespace")
-    p_schema_show.add_argument(
-        "--as-of", type=int, default=None, help="transaction ID upper bound"
-    )
-    p_schema_show.set_defaults(func=cmd_schema_show)
-
     p_put = sub.add_parser("put", help="Assert an EAV triplet")
 
     p_put.add_argument("entity", type=int, help="entity ID (e.g., 42)")
@@ -613,7 +526,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_put.set_defaults(func=cmd_put)
 
     p_get = sub.add_parser("get", help="Retrieve active values for an entity")
-    p_get.add_argument("entity", type=int, help="entity ID")
+    p_get.add_argument("entity", help="entity ID or :db/ident alias")
     p_get.add_argument(
         "attr", nargs="?", type=attr_type, help="optional attribute filter"
     )
