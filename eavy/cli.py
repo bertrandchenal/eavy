@@ -100,12 +100,12 @@ class Store:
         self.db_path = db_path
         self._as_of = as_of  # tx upper bound (None = latest)
         self.records: list[Record] = []  # parsed records
-        self.active: dict[tuple[str, str], list[Record]] = {}  # live triplets
-        self.ident_map: dict[str, str] = {}  # :db/ident -> eid
-        self.schema_map: dict[str, Record] = (
+        self.active: dict[tuple[int, str], list[Record]] = {}  # live triplets
+        self.ident_map: dict[str, int] = {}  # :db/ident -> eid
+        self.schema_map: dict[int, Record] = (
             {}
         )  # eid -> schema defs (incl. :schema/attr)
-        self.schema_attr_map: dict[str, str] = {}  # :schema/attr value -> eid
+        self.schema_attr_map: dict[str, int] = {}  # :schema/attr value -> eid
         self.max_id: int = 0
         self._loaded = False
 
@@ -134,13 +134,11 @@ class Store:
                     self._apply_schema_attr(rec)
 
     def _track_max_id(self, rec: Record) -> None:
-        raw = str(rec.get("e", ""))
-        if raw.isdigit():
-            self.max_id = max(self.max_id, int(raw))
+        self.max_id = max(self.max_id, rec["e"])
 
     def _apply_active(self, rec: Record) -> None:
         key = (
-            str(rec["e"]),
+            rec["e"],
             rec["a"],
         )
         if rec["op"] == "+":
@@ -154,15 +152,15 @@ class Store:
 
     def _apply_ident(self, rec: Record) -> None:
         if isinstance(rec["v"], str):
-            self.ident_map[rec["v"]] = str(rec["e"])
+            self.ident_map[rec["v"]] = rec["e"]
 
     def _apply_schema(self, rec: Record) -> None:
-        eid = str(rec["e"])
+        eid = rec["e"]
         self.schema_map.setdefault(eid, {})[rec["a"]] = rec["v"]
 
     def _apply_schema_attr(self, rec: Record) -> None:
         if isinstance(rec["v"], str):
-            self.schema_attr_map[rec["v"]] = str(rec["e"])
+            self.schema_attr_map[rec["v"]] = rec["e"]
 
     def load(self) -> None:
         """Read the JSONL store once and fold it into memory."""
@@ -201,9 +199,19 @@ class Store:
         return chain.from_iterable(self.active.values())
 
     @loaded
-    def resolve(self, token: str) -> str:
-        """Resolve a :db/ident alias to its canonical entity ID if present."""
-        return self.ident_map.get(token, token)
+    def resolve(self, token: str) -> int:
+        """Resolve an entity token to its numeric entity ID.
+
+        A :db/ident alias resolves to its canonical entity ID, a decimal
+        string resolves to itself, anything else is rejected.
+        """
+
+        eid = self.ident_map.get(token)
+        if eid is not None:
+            return eid
+        if token.isdigit():
+            return int(token)
+        raise ValueError(f"unknown entity {token!r}")
 
     @loaded
     def get_schema(self, attr: str) -> Record:
@@ -212,13 +220,13 @@ class Store:
         return dict(self.schema_map.get(eid, {})) if eid else {}
 
     @loaded
-    def next_id(self, start: int = 1) -> str:
+    def next_id(self, start: int = 1) -> int:
         """Allocate the next numeric entity ID across the transaction log."""
-        return str(max(self.max_id, start - 1) + 1)
+        return max(self.max_id, start - 1) + 1
 
     @loaded
     def append_batch(
-        self, ops: list[tuple[str, str, str, Any]]
+        self, ops: list[tuple[str, int, str, Any]]
     ) -> list[Record]:
         """Append multiple (+ / -) assertions under a single shared tx ID."""
         tx = (self.records[-1]["tx"] + 1) if self.records else 1
@@ -235,8 +243,8 @@ class Store:
         return entries
 
     def validate_triplet(
-        self, entity: str, attr: str, value: Any, ignore_cardinality: bool = False
-    ) -> list[tuple[str, str, str, Any]]:
+        self, entity: int, attr: str, value: Any, ignore_cardinality: bool = False
+    ) -> list[tuple[str, int, str, Any]]:
         """
         Enforce schema type and cardinality constraints.
         Returns a list of required retractions.
@@ -343,7 +351,7 @@ def emit_jsonl(records: list[Record]) -> None:
 
 def fact_group_order(item):
     (ns, eid), _ = item
-    return (ns, (0, int(eid)) if eid.isdigit() else (1, eid))
+    return (ns, eid)
 
 
 def emit_facts(rows: list[Record], compact=False) -> None:
@@ -366,7 +374,7 @@ def emit_facts(rows: list[Record], compact=False) -> None:
 
     sep = "  " if compact else "\n  "
     for (ns, eid), items in sorted(groups.items(), key=fact_group_order):
-        ref = f"{eid}:{ns}/" if ns else eid
+        ref = f"{eid}:{ns}/" if ns else str(eid)
         pairs = sep.join(
             f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in sorted(items, key=lambda kv: kv[0])
         )
@@ -374,7 +382,7 @@ def emit_facts(rows: list[Record], compact=False) -> None:
 
 
 def cmd_put(store: Store, args: argparse.Namespace) -> int:
-    entity = store.resolve(args.entity)
+    entity = args.entity
     value = parse_value(args.value)
     attr = args.attr
 
@@ -400,7 +408,7 @@ def cmd_put(store: Store, args: argparse.Namespace) -> int:
 def cmd_get(store: Store, args: argparse.Namespace) -> int:
     if args.as_of is not None:
         store = store.as_of(args.as_of)
-    entity = store.resolve(args.entity)
+    entity = args.entity
     rows = [
         rec
         for rec in store.get_active()
@@ -417,7 +425,7 @@ def cmd_get(store: Store, args: argparse.Namespace) -> int:
 
 
 def cmd_retract(store: Store, args: argparse.Namespace) -> int:
-    entity = store.resolve(args.entity)
+    entity = args.entity
     attr = args.attr
     value = args.value
 
@@ -576,7 +584,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_put = sub.add_parser("put", help="Assert an EAV triplet")
 
-    p_put.add_argument("entity", help="entity ID (e.g., 42 or user:ada)")
+    p_put.add_argument("entity", type=int, help="entity ID (e.g., 42)")
     p_put.add_argument(
         "attr", type=attr_type, help="attribute keyword (e.g., :user/name)"
     )
@@ -585,7 +593,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_put.set_defaults(func=cmd_put)
 
     p_get = sub.add_parser("get", help="Retrieve active values for an entity")
-    p_get.add_argument("entity", help="entity ID")
+    p_get.add_argument("entity", type=int, help="entity ID")
     p_get.add_argument(
         "attr", nargs="?", type=attr_type, help="optional attribute filter"
     )
@@ -597,7 +605,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_get.set_defaults(func=cmd_get)
 
     p_retract = sub.add_parser("retract", help="Retract EAV fact(s)")
-    p_retract.add_argument("entity", help="entity ID")
+    p_retract.add_argument("entity", type=int, help="entity ID")
     p_retract.add_argument(
         "attr",
         nargs="?",
@@ -614,7 +622,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_query = sub.add_parser(
         "query", help="Match active EAV triplets using '?' wildcards"
     )
-    p_query.add_argument("entity", nargs="?", default="?", help="entity ID or '?'")
+    p_query.add_argument(
+        "entity", nargs="?", default="?", help="entity ID, :db/ident alias or '?'"
+    )
     p_query.add_argument(
         "attr", type=query_attr_type, nargs="?", default="?", help="attribute or '?'"
     )
