@@ -14,11 +14,11 @@ triplets of entity, attribute, and value.
   (e.g. `eavy query person-ada`).
 - **Strict Syntax**: All attributes must follow the `:namespace/name`
   format.
-- **Built-in Attributes**: `:schema/*` and `:db/*` are writable without
-  a schema. Every other attribute must have a schema before writing.
+- **Built-in Attributes**: `:db/*` is writable without a schema. Every
+  other attribute must have a schema before writing.
 - **Schema Enforcement**: Supports type checking and cardinality
-  constraints. Schema is just data, stored as `:schema/attr`,
-  `:schema/type`, `:schema/cardinality` and `:schema/doc` facts.
+  constraints. Schema is just data, stored as `:db/attr`, `:db/type`,
+  `:db/cardinality` and `:db/doc` facts.
 
 
 ## Installation
@@ -32,18 +32,21 @@ pip install .
 Define schema
 
 ``` shell
-$ eavy new :schema/attr :person/name :schema/type :type/str :schema/cardinality :cardinality/one :schema/doc "Full name"
+$ eavy new :db/attr :person/name \
+  :db/type :type/str \
+  :db/cardinality :cardinality/one \
+  :db/doc "Full name"
 tx=1 id=1
-$ eavy new :schema/attr :person/study :schema/type :type/str :schema/doc "Field of study"
+$ eavy new :db/attr :person/study :db/type :type/str :db/doc "Field of study"
 tx=2 id=2
 
 $ eavy query
-1:schema/
+1:db/
   attr=":person/name"
   cardinality=":cardinality/one"
   doc="Full name"
   type=":type/str"
-2:schema/
+2:db/
   attr=":person/study"
   doc="Field of study"
   type=":type/str"
@@ -111,12 +114,12 @@ $ eavy query
 4:person/
   name="Ada Lovelace"
   study="Programming"
-1:schema/
+1:db/
   attr=":person/name"
   cardinality=":cardinality/one"
   doc="Full name"
   type=":type/str"
-2:schema/
+2:db/
   attr=":person/study"
   doc="Field of study"
   type=":type/str"

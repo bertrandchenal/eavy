@@ -24,13 +24,13 @@ VERSION = "0.1.0"
 
 # Datomic-style attribute keywords
 ATTR_IDENT = ":db/ident"
-SCHEMA_TYPE = ":schema/type"
-SCHEMA_CARDINALITY = ":schema/cardinality"
-SCHEMA_DOC = ":schema/doc"
-SCHEMA_ATTR = ":schema/attr"
+SCHEMA_TYPE = ":db/type"
+SCHEMA_CARDINALITY = ":db/cardinality"
+SCHEMA_DOC = ":db/doc"
+SCHEMA_ATTR = ":db/attr"
 ATTR_RE = re.compile(r"^:[a-z0-9._-]+/[a-z0-9._-]+$")
 ALL_SCHEMA_ATTRS = {SCHEMA_TYPE, SCHEMA_CARDINALITY, SCHEMA_DOC, SCHEMA_ATTR}
-BUILTIN_NAMESPACES = (":schema/", ":db/")
+BUILTIN_NAMESPACES = (":db/",)
 
 
 def parse_value(raw: str) -> Any:
@@ -42,7 +42,7 @@ def parse_value(raw: str) -> Any:
 
 
 def is_builtin_attr(attr: str) -> bool:
-    """Built-in attributes (:schema/*, :db/*) are writable without a schema."""
+    """Built-in attributes (:db/*) are writable without a schema."""
     return attr.startswith(BUILTIN_NAMESPACES)
 
 
@@ -268,7 +268,7 @@ class Store:
         if not schema and not is_builtin_attr(attr):
             raise ValueError(
                 f"attribute {attr!r} has no schema; define it first with "
-                ":schema/attr and :schema/type facts"
+                ":db/attr and :db/type facts"
             )
 
         # 1. Type Checking

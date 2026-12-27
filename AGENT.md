@@ -11,8 +11,7 @@ change**. Do **not** maintain or edit any central index file
 - Use the `USER` environment variable as the default `<owner>` (and
   `author` in frontmatter) unless specified otherwise.
 - Small/minor changes that don't warrant their own dedicated file can be
-  noted in `changes/misc.md` (fixed name; a running list, not a per-change
-  file).
+  noted in `changes/<YYYY-MM-DD>-<owner>-misc.md`.
 
 To create a change, copy one of the examples below, rename it
 `<YYYY-MM-DD>-<owner>-<slug>.md`, and fill in the frontmatter.
