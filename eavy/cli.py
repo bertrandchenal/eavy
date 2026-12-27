@@ -10,8 +10,10 @@ import re
 import sys
 from collections.abc import Iterable
 from datetime import datetime, timezone
+from bisect import bisect_left, bisect_right
 from functools import wraps, partial
 from itertools import chain
+from math import inf
 from pathlib import Path
 from typing import Any
 
@@ -102,11 +104,8 @@ class Store:
         self.records: list[Record] = []  # parsed records
         self.active: dict[tuple[int, str], list[Record]] = {}  # live triplets
         self.ident_map: dict[str, int] = {}  # :db/ident -> eid
-        self.schema_map: dict[int, Record] = (
-            {}
-        )  # eid -> schema defs (incl. :schema/attr)
-        self.schema_attr_map: dict[str, int] = {}  # :schema/attr value -> eid
         self.max_id: int = 0
+        self.index: list[tuple[str, int]] = []  # sorted (attr, ent) pairs
         self._loaded = False
 
     def read(self, records: Iterable[Record]) -> None:
@@ -116,22 +115,17 @@ class Store:
         the derived indexes from the net-active facts.
         """
         self.ident_map = {}
-        self.schema_map = {}
-        self.schema_attr_map = {}
         for rec in records:
             if self._as_of is not None and rec["tx"] > self._as_of:
                 break
             self._track_max_id(rec)
             self.records.append(rec)
             self._apply_active(rec)
-        for rec in chain.from_iterable(self.active.values()):
-            a = rec["a"]
-            if a == ATTR_IDENT:
+        active_recs = list(chain.from_iterable(self.active.values()))
+        self.index = sorted({(rec["a"], rec["e"]) for rec in active_recs})
+        for rec in active_recs:
+            if rec["a"] == ATTR_IDENT:
                 self._apply_ident(rec)
-            elif a in ALL_SCHEMA_ATTRS:
-                self._apply_schema(rec)
-                if a == SCHEMA_ATTR:
-                    self._apply_schema_attr(rec)
 
     def _track_max_id(self, rec: Record) -> None:
         self.max_id = max(self.max_id, rec["e"])
@@ -153,14 +147,6 @@ class Store:
     def _apply_ident(self, rec: Record) -> None:
         if isinstance(rec["v"], str):
             self.ident_map[rec["v"]] = rec["e"]
-
-    def _apply_schema(self, rec: Record) -> None:
-        eid = rec["e"]
-        self.schema_map.setdefault(eid, {})[rec["a"]] = rec["v"]
-
-    def _apply_schema_attr(self, rec: Record) -> None:
-        if isinstance(rec["v"], str):
-            self.schema_attr_map[rec["v"]] = rec["e"]
 
     def load(self) -> None:
         """Read the JSONL store once and fold it into memory."""
@@ -199,6 +185,13 @@ class Store:
         return chain.from_iterable(self.active.values())
 
     @loaded
+    def entities_for(self, attr: str) -> list[int]:
+        """Entity IDs having `attr`, in ascending numeric order."""
+        lo = bisect_left(self.index, (attr, -1))
+        hi = bisect_right(self.index, (attr, inf))
+        return [eid for _, eid in self.index[lo:hi]]
+
+    @loaded
     def resolve(self, token: str) -> int:
         """Resolve an entity token to its numeric entity ID.
 
@@ -214,10 +207,28 @@ class Store:
         raise ValueError(f"unknown entity {token!r}")
 
     @loaded
+    def schema_eid(self, attr: str) -> int | None:
+        """Entity ID defining `attr`, or None if `attr` has no schema."""
+        for eid in self.entities_for(SCHEMA_ATTR):
+            for rec in self.active.get((eid, SCHEMA_ATTR), ()):
+                if rec["v"] == attr:
+                    return eid
+        return None
+
+    @loaded
+    def schema_defs(self, eid: int) -> Record:
+        """Schema definitions (`a` -> `v`) for schema entity `eid`."""
+        defs: Record = {}
+        for a in ALL_SCHEMA_ATTRS:
+            for rec in self.active.get((eid, a), ()):
+                defs[a] = rec["v"]
+        return defs
+
+    @loaded
     def get_schema(self, attr: str) -> Record:
         """Retrieve current schema definitions for a specific attribute."""
-        eid = self.schema_attr_map.get(attr)
-        return dict(self.schema_map.get(eid, {})) if eid else {}
+        eid = self.schema_eid(attr)
+        return self.schema_defs(eid) if eid is not None else {}
 
     @loaded
     def next_id(self, start: int = 1) -> int:
@@ -289,8 +300,10 @@ def cmd_schema_set(store: Store, args: argparse.Namespace) -> int:
         return 2
 
     store.load()
-    is_new = attr not in store.schema_attr_map
-    eid = store.schema_attr_map.get(attr) or store.next_id()
+    eid = store.schema_eid(attr)
+    is_new = eid is None
+    if eid is None:
+        eid = store.next_id()
     current_schema = store.get_schema(attr)
 
     ops: list[tuple[str, str, str, Any]] = []
@@ -325,16 +338,14 @@ def cmd_schema_show(store: Store, args: argparse.Namespace) -> int:
     store.load()
 
     schema_records = []
-    for eid, defs in store.schema_map.items():
+    for eid in store.entities_for(SCHEMA_ATTR):
+        defs = store.schema_defs(eid)
         if args.namespace:
             defined = defs.get(SCHEMA_ATTR, "")
             if not defined.startswith(f":{args.namespace}/"):
                 continue
         for attr in defs:
-            key = (eid, attr)
-            recs = store.active.get(key)
-            if recs is not None:
-                schema_records.extend(recs)
+            schema_records.extend(store.active.get((eid, attr), ()))
 
     if getattr(args, "json", False):
         emit_jsonl(schema_records)
@@ -482,8 +493,17 @@ def cmd_query(store: Store, args: argparse.Namespace) -> int:
     if e_pat != "?":
         e_pat = store.resolve(e_pat)
 
+    if e_pat == "?" and a_pat != "?":
+        candidates = (
+            rec
+            for eid in store.entities_for(a_pat)
+            for rec in store.active.get((eid, a_pat), ())
+        )
+    else:
+        candidates = store.get_active()
+
     rows: list[Record] = []
-    for rec in store.get_active():
+    for rec in candidates:
         if e_pat != "?" and rec["e"] != e_pat:
             continue
         if a_pat != "?" and rec["a"] != a_pat:
