@@ -10,7 +10,7 @@ import re
 import sys
 from collections.abc import Iterable
 from datetime import datetime, timezone
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left, bisect_right, insort
 from functools import wraps, partial
 from itertools import chain
 from math import inf
@@ -115,38 +115,48 @@ class Store:
     def read(self, records: Iterable[Record]) -> None:
         """Fold parsed records into the in-memory state (stop at `as_of`).
 
-        First pass builds `records`, `active` and `max_id`; second pass builds
-        the derived indexes from the net-active facts.
+        `active`, `index` and `ident_map` are maintained incrementally by
+        `_apply_active`.
         """
-        self.ident_map = {}
         for rec in records:
             if self._as_of is not None and rec["tx"] > self._as_of:
                 break
             self._track_max_id(rec)
             self.records.append(rec)
             self._apply_active(rec)
-        active_recs = list(chain.from_iterable(self.active.values()))
-        self.index = sorted({(rec["a"], rec["e"]) for rec in active_recs})
-        for rec in active_recs:
-            if rec["a"] == ATTR_IDENT:
-                self._apply_ident(rec)
 
     def _track_max_id(self, rec: Record) -> None:
         self.max_id = max(self.max_id, rec["e"])
 
     def _apply_active(self, rec: Record) -> None:
-        key = (
-            rec["e"],
-            rec["a"],
-        )
+        key = (rec["e"], rec["a"])
+        attr, eid, value = rec["a"], rec["e"], rec["v"]
         if rec["op"] == "+":
-            self.active.setdefault(key, []).append(rec)
-        elif rec["op"] == "-":
-            edited = [el for el in self.active.get(key, []) if not same_val(rec, el)]
-            if edited:
-                self.active[key] = edited
+            existing = self.active.get(key)
+            if existing is not None and any(same_val(rec, el) for el in existing):
+                return  # duplicate value — skip
+            if existing is None:
+                self.active[key] = [rec]
+                insort(self.index, (attr, eid))
             else:
-                self.active.pop(key, None)
+                existing.append(rec)
+            if attr == ATTR_IDENT:
+                self._apply_ident(rec)
+        elif rec["op"] == "-":
+            current = self.active.get(key, [])
+            edited = [el for el in current if not same_val(rec, el)]
+            if len(edited) != len(current):
+                # a matching value was actually removed
+                if edited:
+                    self.active[key] = edited
+                else:
+                    self.active.pop(key, None)
+                    idx = bisect_left(self.index, (attr, eid))
+                    if idx < len(self.index) and self.index[idx] == (attr, eid):
+                        self.index.pop(idx)
+                if attr == ATTR_IDENT and isinstance(value, str):
+                    if self.ident_map.get(value) == eid:
+                        del self.ident_map[value]
 
     def _apply_ident(self, rec: Record) -> None:
         if isinstance(rec["v"], str):
@@ -282,7 +292,7 @@ class Store:
         ):
             current_rec = self.active.get((entity, attr))
             current_val = current_rec and current_rec[0]["v"]
-            if current_val is not None and current_val != value:
+            if current_val is not None and serialize(current_val) != serialize(value):
                 retractions.append(("-", entity, attr, current_val))
 
         return retractions
@@ -327,15 +337,23 @@ def emit_facts(rows: list[Record], compact=False) -> None:
 
 
 def cmd_put(store: Store, args: argparse.Namespace) -> int:
-    entity = args.entity
     value = parse_value(args.value)
     attr = args.attr
 
     try:
+        entity = store.resolve(args.entity)
         retractions = store.validate_triplet(entity, attr, value)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+
+    # No-op: the exact value is already active for this (entity, attr)
+    current = store.active.get((entity, attr), [])
+    if any(serialize(value) == serialize(rec["v"]) for rec in current):
+        tx = store.records[-1]["tx"] if store.records else 0
+        if not args.json:
+            print(f"tx={tx} (no-op: value already present)")
+        return 0
 
     ops = retractions + [("+", entity, attr, value)]
 
@@ -371,7 +389,11 @@ def cmd_get(store: Store, args: argparse.Namespace) -> int:
 
 def cmd_retract(store: Store, args: argparse.Namespace) -> int:
     store.load()
-    entity = args.entity
+    try:
+        entity = store.resolve(args.entity)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     attr = args.attr
     value = args.value
 
@@ -466,6 +488,7 @@ def cmd_new(store: Store, args: argparse.Namespace) -> int:
         raise ValueError("nothing to assert; provide attr/value pairs")
 
     validated_attrs: list[tuple[str, Any]] = []
+    seen: dict[str, list[Any]] = {}  # attr -> values asserted in this command
     for i in range(0, len(pairs), 2):
         raw_attr, raw_val = pairs[i], pairs[i + 1]
         try:
@@ -478,6 +501,17 @@ def cmd_new(store: Store, args: argparse.Namespace) -> int:
         # Schema enforcement on initial attributes
         # For 'new', we ignore cardinality because it's a new entity.
         store.validate_triplet(eid, attr, val, ignore_cardinality=True)
+
+        # Enforce :cardinality/one within this command and dedupe repeats
+        prev_vals = seen.setdefault(attr, [])
+        if any(serialize(prev) == serialize(val) for prev in prev_vals):
+            continue  # exact duplicate — skip
+        if prev_vals and store.get_schema(attr).get(SCHEMA_CARDINALITY) == ":cardinality/one":
+            raise ValueError(
+                f"attribute {attr!r} has :cardinality/one but was given "
+                f"multiple different values"
+            )
+        prev_vals.append(val)
         validated_attrs.append((attr, val))
 
     ops: list[tuple[str, str, str, Any]] = []
@@ -517,7 +551,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_put = sub.add_parser("put", help="Assert an EAV triplet")
 
-    p_put.add_argument("entity", type=int, help="entity ID (e.g., 42)")
+    p_put.add_argument("entity", help="entity ID or :db/ident alias")
     p_put.add_argument(
         "attr", type=attr_type, help="attribute keyword (e.g., :user/name)"
     )
@@ -538,7 +572,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_get.set_defaults(func=cmd_get)
 
     p_retract = sub.add_parser("retract", help="Retract EAV fact(s)")
-    p_retract.add_argument("entity", type=int, help="entity ID")
+    p_retract.add_argument("entity", help="entity ID or :db/ident alias")
     p_retract.add_argument(
         "attr",
         nargs="?",
