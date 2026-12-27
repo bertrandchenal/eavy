@@ -10,8 +10,8 @@ triplets of entity, attribute, and value.
 - **Append-only Log**: Every change is recorded as a new transaction
   in a JSONL file.
 - **Entity IDs**: Entities are identified by numeric IDs (`int`).
-  `:db/ident` aliases can be resolved with `query`
-  (e.g. `eavy query person-ada`).
+  `:db/ident` aliases can be resolved with `get`/`find`
+  (e.g. `eavy get ada`).
 - **Strict Syntax**: All attributes must follow the `:namespace/name`
   format.
 - **Built-in Attributes**: `:db/*` is writable without a schema. Every
@@ -40,7 +40,7 @@ tx=1 id=1
 $ eavy new :db/attr :person/study :db/type :type/str :db/doc "Field of study"
 tx=2 id=2
 
-$ eavy query
+$ eavy find
 1:db/
   attr=":person/name"
   cardinality=":cardinality/one"
@@ -104,7 +104,7 @@ $ eavy get ada
 List all records
 
 ``` shell
-$ eavy query
+$ eavy find
 4:db/
   ident="ada"
 3:person/
@@ -125,7 +125,7 @@ $ eavy query
   type=":type/str"
 ```
 
-Query by entity
+Find by entity
 
 ``` shell
 $ eavy get 3
@@ -138,17 +138,17 @@ $ eavy get 3
 or
 
 ``` shell
-$ eavy query 3
+$ eavy find --entity 3
 3:person/
   name="Rosalind Franklin"
   study="Chemistry"
   study="Biology"
 ```
 
-Query by attr
+Find by attr
 
 ``` shell
-$ eavy query ? :person/study
+$ eavy find :person/study
 3:person/
   study="Chemistry"
   study="Biology"
@@ -160,7 +160,7 @@ $ eavy query ? :person/study
 or by value
 
 ``` shell
-$ eavy query ? ? Programming
+$ eavy find --value Programming
 4:person/
   study="Programming"
 ```

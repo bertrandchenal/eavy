@@ -74,13 +74,6 @@ def attr_type(raw: str) -> str:
     return raw
 
 
-def query_attr_type(raw: str) -> str:
-    """Allow '?' wildcard for query; otherwise enforce :namespace/name."""
-    if raw == "?":
-        return raw
-    return attr_type(raw)
-
-
 def loaded(method):
     """Decorator: ensure the Store is loaded before calling the method."""
 
@@ -181,10 +174,6 @@ class Store:
                         ) from exc
         self.read(records)
         self._loaded = True
-
-    @loaded
-    def get_records(self) -> list[Record]:
-        return self.records
 
     @loaded
     def as_of(self, tx: int) -> "Store":
@@ -371,12 +360,8 @@ def cmd_put(store: Store, args: argparse.Namespace) -> int:
 def cmd_get(store: Store, args: argparse.Namespace) -> int:
     if args.as_of is not None:
         store = store.as_of(args.as_of)
-    entity = store.resolve(args.entity)
-    rows = [
-        rec
-        for rec in store.get_active()
-        if rec["e"] == entity and (args.attr is None or rec["a"] == args.attr)
-    ]
+    eids = {store.resolve(tok) for tok in args.args}
+    rows = [rec for rec in store.get_active() if rec["e"] in eids]
 
     if args.json:
         emit_jsonl(rows)
@@ -388,7 +373,6 @@ def cmd_get(store: Store, args: argparse.Namespace) -> int:
 
 
 def cmd_retract(store: Store, args: argparse.Namespace) -> int:
-    store.load()
     try:
         entity = store.resolve(args.entity)
     except ValueError as exc:
@@ -439,33 +423,32 @@ def cmd_retract(store: Store, args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_query(store: Store, args: argparse.Namespace) -> int:
+def cmd_find(store: Store, args: argparse.Namespace) -> int:
     if args.as_of is not None:
         store = store.as_of(args.as_of)
-    e_pat = args.entity
-    a_pat = args.attr
-    v_pat = args.value
-    v_parsed = None if v_pat in (None, "?") else parse_value(v_pat)
+    attr = args.attr
+    eids = None
+    if args.entity is not None:
+        eids = {store.resolve(tok) for tok in args.entity.split(",")}
+    value = None
+    if args.value is not None:
+        value = parse_value(args.value)
 
-    if e_pat != "?":
-        e_pat = store.resolve(e_pat)
-
-    if e_pat == "?" and a_pat != "?":
+    if attr is not None:
+        candidate_eids = store.entities_for(attr)
+        if eids is not None:
+            candidate_eids = [e for e in candidate_eids if e in eids]
         candidates = (
-            rec
-            for eid in store.entities_for(a_pat)
-            for rec in store.active.get((eid, a_pat), ())
+            rec for eid in candidate_eids for rec in store.active.get((eid, attr), ())
         )
     else:
         candidates = store.get_active()
 
     rows: list[Record] = []
     for rec in candidates:
-        if e_pat != "?" and rec["e"] != e_pat:
+        if eids is not None and rec["e"] not in eids:
             continue
-        if a_pat != "?" and rec["a"] != a_pat:
-            continue
-        if v_pat is not None and v_pat != "?" and rec["v"] != v_parsed:
+        if value is not None and serialize(rec["v"]) != serialize(value):
             continue
         rows.append(rec)
 
@@ -559,10 +542,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_put.add_argument("value", help="JSON literal or string value")
     p_put.set_defaults(func=cmd_put)
 
-    p_get = sub.add_parser("get", help="Retrieve active values for an entity")
-    p_get.add_argument("entity", help="entity ID or :db/ident alias")
+    p_get = sub.add_parser(
+        "get", help="Retrieve active values for one or more entities"
+    )
     p_get.add_argument(
-        "attr", nargs="?", type=attr_type, help="optional attribute filter"
+        "args",
+        nargs="+",
+        metavar="EID",
+        help="entity ID(s) or :db/ident alias(es)",
     )
 
     p_get.add_argument(
@@ -586,22 +573,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_retract.set_defaults(func=cmd_retract)
 
-    p_query = sub.add_parser(
-        "query", help="Match active EAV triplets using '?' wildcards"
+    p_find = sub.add_parser("find", help="Find facts matching filters")
+    p_find.add_argument(
+        "attr",
+        nargs="?",
+        type=attr_type,
+        help="optional attribute filter (e.g. :person/name)",
     )
-    p_query.add_argument(
-        "entity", nargs="?", default="?", help="entity ID, :db/ident alias or '?'"
+    p_find.add_argument(
+        "--entity",
+        "-e",
+        help="filter by entity ID or :db/ident alias (comma-separated for multiple)",
     )
-    p_query.add_argument(
-        "attr", type=query_attr_type, nargs="?", default="?", help="attribute or '?'"
-    )
-
-    p_query.add_argument("value", nargs="?", default="?", help="value or '?'")
-    p_query.add_argument(
+    p_find.add_argument("--value", "-v", help="filter by value")
+    p_find.add_argument(
         "--as-of", type=int, default=None, help="transaction ID upper bound"
     )
 
-    p_query.set_defaults(func=cmd_query)
+    p_find.set_defaults(func=cmd_find)
 
     p_new = sub.add_parser(
         "new", help="Allocate a new entity ID and assert initial facts"
