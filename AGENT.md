@@ -16,6 +16,11 @@ change**. Do **not** maintain or edit any central index file
 To create a change, copy one of the examples below, rename it
 `<YYYY-MM-DD>-<owner>-<slug>.md`, and fill in the frontmatter.
 
+Files in `changes/` are a historical record. When a later change makes
+an older entry stale (e.g. a rename), leave it as it was and simply
+record the new change in its own file.
+
+
 ## Examples
 
 ### `changes/2026-12-22-alice-oauth-refresh.md`
