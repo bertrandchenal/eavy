@@ -359,7 +359,7 @@ def emit_facts(rows: list[Record], compact=False) -> None:
         print(f"{ref}{sep}{pairs}")
 
 
-HELP_ORDER = ["overview", "put", "get", "find", "new", "retract", "schema", "advanced"]
+HELP_ORDER = ["overview", "put", "get", "match", "new", "retract", "schema", "advanced"]
 
 
 def cmd_help(store: Store, args: argparse.Namespace) -> int:
@@ -481,7 +481,7 @@ def cmd_retract(store: Store, args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_find(store: Store, args: argparse.Namespace) -> int:
+def cmd_match(store: Store, args: argparse.Namespace) -> int:
     if args.as_of is not None:
         store = store.as_of(args.as_of)
     attr = args.attr
@@ -634,24 +634,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_retract.set_defaults(func=cmd_retract)
 
-    p_find = sub.add_parser("find", help="Find facts matching filters")
-    p_find.add_argument(
+    p_match = sub.add_parser("match", help="Match facts by filters")
+    p_match.add_argument(
         "attr",
         nargs="?",
         type=attr_type,
         help="optional attribute filter (e.g. :person/name)",
     )
-    p_find.add_argument(
+    p_match.add_argument(
         "--entity",
         "-e",
         help="filter by entity ID or :db/ident alias (comma-separated for multiple)",
     )
-    p_find.add_argument("--value", "-v", help="filter by value")
-    p_find.add_argument(
+    p_match.add_argument("--value", "-v", help="filter by value")
+    p_match.add_argument(
         "--as-of", type=int, default=None, help="transaction ID upper bound"
     )
 
-    p_find.set_defaults(func=cmd_find)
+    p_match.set_defaults(func=cmd_match)
 
     p_new = sub.add_parser(
         "new", help="Allocate a new entity ID and assert initial facts"
@@ -697,7 +697,7 @@ HELP_TOPICS = {
     attribute must have a schema first.
 
     Sub-topics (eavy help <topic>):
-      put, get, find, new, retract   the commands
+      put, get, match, new, retract   the commands
       schema                         types, validation, refs, cardinality
       advanced                       --json, redirection, subsets, snapshots
     Use all (eavy help all) to print everything.
@@ -743,18 +743,18 @@ HELP_TOPICS = {
 
     --json emits JSONL records. Exit status is 1 when no facts are found.
     """,
-    "find": """
-    eavy find [ATTR] [--entity EIDs] [--value VALUE] [--as-of TX]
+    "match": """
+    eavy match [ATTR] [--entity EIDs] [--value VALUE] [--as-of TX]
 
-    Find facts matching filters. All provided filters are ANDed; an omitted
+    Match facts by filters. All provided filters are ANDed; an omitted
     filter means no filter on that dimension.
 
     Examples:
-      eavy find                         # everything
-      eavy find :person/study           # filter by attribute
-      eavy find --entity 3,person-ada   # filter by entity (comma-separated)
-      eavy find --value Biology         # filter by value
-      eavy find :person/name -e person-ada -v "Ada Lovelace"
+      eavy match                         # everything
+      eavy match :person/study           # filter by attribute
+      eavy match --entity 3,person-ada   # filter by entity (comma-separated)
+      eavy match --value Biology         # filter by value
+      eavy match :person/name -e person-ada -v "Ada Lovelace"
 
     --json emits JSONL records. --compact gives single-line output.
     """,
@@ -828,21 +828,21 @@ HELP_TOPICS = {
     eavy writes machine-readable JSONL with --json. Redirect it to build a
     new database from the active facts (schema, idents and data included):
 
-      eavy --json find > fresh.jsonl
-      eavy -d fresh.jsonl find          # read from the new file
+      eavy --json match > fresh.jsonl
+      eavy -d fresh.jsonl match          # read from the new file
 
     Build a subset by filtering before redirecting:
 
-      eavy --json find :person/name > names.jsonl
-      eavy --json find -e 3,4 > two-entities.jsonl
+      eavy --json match :person/name > names.jsonl
+      eavy --json match -e 3,4 > two-entities.jsonl
 
     Materialise a snapshot as of a transaction id with --as-of:
 
-      eavy --json find --as-of 5 > snapshot-at-5.jsonl
+      eavy --json match --as-of 5 > snapshot-at-5.jsonl
       eavy get 3 --as-of 5                       # view without redirecting
 
     Note: global flags such as --json go before the subcommand
-    (e.g. `eavy --json find`, not `eavy find --json`).
+    (e.g. `eavy --json match`, not `eavy match --json`).
     """,
 }
 

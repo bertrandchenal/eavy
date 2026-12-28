@@ -10,7 +10,7 @@ triplets of entity, attribute, and value.
 - **Append-only Log**: Every change is recorded as a new transaction
   in a JSONL file.
 - **Entity IDs**: Entities are identified by numeric IDs (`int`).
-  `:db/ident` aliases can be resolved with `get`/`find`
+  `:db/ident` aliases can be resolved with `get`/`match`
   (e.g. `eavy get ada`).
 - **Strict Syntax**: All attributes must follow the `:namespace/name`
   format.
@@ -40,7 +40,7 @@ tx=1 id=1
 $ eavy new :db/attr :person/study :db/type :type/str :db/doc "Field of study"
 tx=2 id=2
 
-$ eavy find
+$ eavy match
 1:db/
   attr=":person/name"
   cardinality=":cardinality/one"
@@ -104,16 +104,7 @@ $ eavy get ada
 List all records
 
 ``` shell
-$ eavy find
-4:db/
-  ident="ada"
-3:person/
-  name="Rosalind Franklin"
-  study="Chemistry"
-  study="Biology"
-4:person/
-  name="Ada Lovelace"
-  study="Programming"
+$ eavy match
 1:db/
   attr=":person/name"
   cardinality=":cardinality/one"
@@ -123,9 +114,18 @@ $ eavy find
   attr=":person/study"
   doc="Field of study"
   type=":type/str"
+4:db/
+  ident="ada"
+3:person/
+  name="Rosalind Franklin"
+  study="Chemistry"
+  study="Biology"
+4:person/
+  name="Ada Lovelace"
+  study="Programming"
 ```
 
-Find by entity
+Match by entity
 
 ``` shell
 $ eavy get 3
@@ -138,17 +138,17 @@ $ eavy get 3
 or
 
 ``` shell
-$ eavy find --entity 3
+$ eavy match --entity 3
 3:person/
   name="Rosalind Franklin"
   study="Chemistry"
   study="Biology"
 ```
 
-Find by attr
+Match by attr
 
 ``` shell
-$ eavy find :person/study
+$ eavy match :person/study
 3:person/
   study="Chemistry"
   study="Biology"
@@ -160,7 +160,7 @@ $ eavy find :person/study
 or by value
 
 ``` shell
-$ eavy find --value Programming
+$ eavy match --value Programming
 4:person/
   study="Programming"
 ```
