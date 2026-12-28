@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+import textwrap
 import urllib.parse
 import uuid
 from collections.abc import Iterable
@@ -295,9 +296,7 @@ class Store:
         return max(self.max_id, start - 1) + 1
 
     @loaded
-    def append_batch(
-        self, ops: list[tuple[str, int, str, Any]]
-    ) -> list[Record]:
+    def append_batch(self, ops: list[tuple[str, int, str, Any]]) -> list[Record]:
         """Append multiple (+ / -) assertions under a single shared tx ID."""
         tx = (self.records[-1]["tx"] + 1) if self.records else 1
         t = datetime.now(timezone.utc).isoformat()
@@ -376,9 +375,33 @@ def emit_facts(rows: list[Record], compact=False) -> None:
     for (ns, eid), items in sorted(groups.items(), key=fact_group_order):
         ref = f"{eid}:{ns}/" if ns else str(eid)
         pairs = sep.join(
-            f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in sorted(items, key=lambda kv: kv[0])
+            f"{k}={json.dumps(v, ensure_ascii=False)}"
+            for k, v in sorted(items, key=lambda kv: kv[0])
         )
         print(f"{ref}{sep}{pairs}")
+
+
+HELP_ORDER = ["overview", "put", "get", "find", "new", "retract", "schema", "advanced"]
+
+
+def cmd_help(store: Store, args: argparse.Namespace) -> int:
+    topic = args.topic or "overview"
+    if topic == "all":
+        sections = [
+            textwrap.dedent(HELP_TOPICS[name]).strip() for name in HELP_ORDER
+        ]
+        print("\n\n---\n\n".join(sections))
+        return 0
+    text = HELP_TOPICS.get(topic)
+    if text is None:
+        known = ", ".join(sorted(set(HELP_TOPICS) | {"all"}))
+        print(
+            f"error: unknown help topic {topic!r}; known topics: {known}",
+            file=sys.stderr,
+        )
+        return 2
+    print(textwrap.dedent(text).strip())
+    return 0
 
 
 def cmd_put(store: Store, args: argparse.Namespace) -> int:
@@ -546,7 +569,10 @@ def cmd_new(store: Store, args: argparse.Namespace) -> int:
         prev_vals = seen.setdefault(attr, [])
         if any(serialize(prev) == serialize(val) for prev in prev_vals):
             continue  # exact duplicate — skip
-        if prev_vals and store.get_schema(attr).get(SCHEMA_CARDINALITY) == ":cardinality/one":
+        if (
+            prev_vals
+            and store.get_schema(attr).get(SCHEMA_CARDINALITY) == ":cardinality/one"
+        ):
             raise ValueError(
                 f"attribute {attr!r} has :cardinality/one but was given "
                 f"multiple different values"
@@ -570,7 +596,7 @@ def cmd_new(store: Store, args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="eavy",
-        description="Store and query Datomic-style EAV (entity, attribute, value) triplets.",
+        description="Store and query Datomic-inspired EAV (entity, attribute, value) triplets.",
     )
     parser.add_argument(
         "-V", "--version", action="version", version=f"%(prog)s {VERSION}"
@@ -662,7 +688,185 @@ def build_parser() -> argparse.ArgumentParser:
         "--start-id", type=int, default=1, help="minimum numeric ID when DB is empty"
     )
     p_new.set_defaults(func=cmd_new)
+
+    p_help = sub.add_parser("help", help="Show usage, concepts and topic help")
+    p_help.add_argument(
+        "topic",
+        nargs="?",
+        default=None,
+        help="help topic (e.g. put, get, schema, advanced, all); omit for the overview",
+    )
+    p_help.set_defaults(func=cmd_help)
     return parser
+
+
+HELP_TOPICS = {
+    "overview": """
+    eavy — a Datomic-inspired EAV (entity, attribute, value) store.
+
+    A fact is a triplet (entity, attribute, value):
+      entity     numeric id, or a :db/ident alias (e.g. "person-ada")
+      attribute  namespaced keyword :namespace/name (e.g. :person/name)
+      value      JSON literal or string
+
+    Concepts:
+      append-only log   every change is appended as transactions to a JSONL file
+      schema as data    attributes are defined by entities holding :db/* facts
+      cardinality       :cardinality/one keeps a single value per attribute
+      idents            :db/ident aliases resolve to numeric entity ids
+
+    Built-in :db/ attributes are writable without a schema; every other
+    attribute must have a schema first.
+
+    Sub-topics (eavy help <topic>):
+      put, get, find, new, retract   the commands
+      schema                         types, validation, refs, cardinality
+      advanced                       --json, redirection, subsets, snapshots
+    Use all (eavy help all) to print everything.
+    """,
+    "put": """
+    eavy put ENTITY ATTR VALUE
+
+    Assert a fact (entity, attribute, value).
+
+      ENTITY  entity id or :db/ident alias (e.g. 3 or "person-ada")
+      ATTR    :namespace/name keyword
+      VALUE   JSON literal or string (parsed as JSON when possible)
+
+    Examples:
+      eavy put 3 :person/name "Rosalind Franklin"
+      eavy put 3 :person/study Biology
+      eavy put person-ada :person/name "Ada Lovelace"   # alias resolves to its entity id
+
+    Cardinality:
+      With :cardinality/one, putting a different value retracts the previous
+      value in the same transaction, so only one value remains.
+        eavy put 3 :person/name "R. Franklin"   # the old value is retracted
+      Putting the exact same value again is a no-op (nothing is appended).
+
+    Refs:
+      For :type/ref attributes the value is resolved to an entity id on
+      write (an int or an alias string is accepted).
+    """,
+    "get": """
+    eavy get EID [EID ...]
+
+    Show all active facts for one or more entities (ids or aliases).
+
+    Examples:
+      eavy get 3
+      eavy get person-ada 3     # multiple entities
+      eavy get 3 --as-of 5      # view as of transaction 5
+
+    Facts are grouped by namespace:
+      3:person/
+        name="Rosalind Franklin"
+        study="Biology"
+
+    --json emits JSONL records. Exit status is 1 when no facts are found.
+    """,
+    "find": """
+    eavy find [ATTR] [--entity EIDs] [--value VALUE] [--as-of TX]
+
+    Find facts matching filters. All provided filters are ANDed; an omitted
+    filter means no filter on that dimension.
+
+    Examples:
+      eavy find                         # everything
+      eavy find :person/study           # filter by attribute
+      eavy find --entity 3,person-ada   # filter by entity (comma-separated)
+      eavy find --value Biology         # filter by value
+      eavy find :person/name -e person-ada -v "Ada Lovelace"
+
+    --json emits JSONL records. --compact gives single-line output.
+    """,
+    "new": """
+    eavy new ATTR VALUE [ATTR VALUE ...] [--start-id N]
+
+    Allocate a new entity id and assert initial facts as attr/value pairs.
+
+    Examples:
+      eavy new :person/name "Grace Hopper" :person/study Programming
+
+      Define a schema (schema is data too):
+        eavy new :db/attr :person/name :db/type :type/str \\
+          :db/cardinality :cardinality/one :db/doc "Full name"
+
+    Cardinality:
+      With :cardinality/one, giving multiple different values for the same
+      attribute in one `new` call is rejected.
+
+    Prints: tx=<n> id=<new-eid>.
+    """,
+    "retract": """
+    eavy retract ENTITY [ATTR [VALUE]]
+
+    Retract facts (remove assertions).
+
+    Examples:
+      eavy retract 3 :person/study Biology   # one specific fact
+      eavy retract 3 :person/study           # all values of that attribute
+      eavy retract 3                         # all facts of that entity
+
+    Refs resolve by alias too:
+      eavy retract 3 :person/fan-of person-ada
+    """,
+    "schema": """
+    Schemas are entities that hold :db/* facts.
+
+      eavy new :db/attr :person/name :db/type :type/str \\
+        :db/cardinality :cardinality/one :db/doc "Full name"
+
+    Schema attributes:
+      :db/attr         the attribute keyword this entity defines
+      :db/type         the value type (see below)
+      :db/cardinality  :cardinality/one | :cardinality/many
+      :db/doc          a documentation string
+
+    Types & validation (a value that does not match is rejected):
+      :type/str         any string
+      :type/int         integer (booleans are not ints)
+      :type/float       int or float (booleans excluded)
+      :type/bool        true / false
+      :type/ref         an entity id (int or :db/ident alias)
+      :type/timestamp   ISO 8601 datetime string (a trailing "Z" is ok)
+      :type/date        ISO 8601 date string (e.g. "2026-12-28")
+      :type/uuid        UUID string
+      :type/uri         URI string with a scheme (e.g. "https://example.com")
+
+    Refs:
+      For :type/ref the value is stored as a numeric entity id. Give an int
+      or an alias string; the alias is resolved to its id on write. The
+      dict form is not allowed.
+
+    Cardinality:
+      :cardinality/one    a single value; putting a new value retracts the old
+      :cardinality/many   multiple values allowed
+      (no :db/cardinality set -> no constraint; values accumulate like "many")
+    """,
+    "advanced": """
+    Advanced: JSON output, redirection, subsets and snapshots.
+
+    eavy writes machine-readable JSONL with --json. Redirect it to build a
+    new database from the active facts (schema, idents and data included):
+
+      eavy --json find > fresh.jsonl
+      eavy -d fresh.jsonl find          # read from the new file
+
+    Build a subset by filtering before redirecting:
+
+      eavy --json find :person/name > names.jsonl
+      eavy --json find -e 3,4 > two-entities.jsonl
+
+    Materialise a snapshot as of a transaction id with --as-of:
+
+      eavy --json find --as-of 5 > snapshot-at-5.jsonl
+      eavy get 3 --as-of 5                       # view without redirecting
+
+    Note: global flags such as --json go before the subcommand
+    (e.g. `eavy --json find`, not `eavy find --json`).
+    """,
+}
 
 
 def main(argv: list[str] | None = None) -> int:
