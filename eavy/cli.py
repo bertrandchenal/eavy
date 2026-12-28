@@ -11,7 +11,7 @@ import sys
 import textwrap
 import urllib.parse
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import date, datetime, timezone
 from bisect import bisect_left, bisect_right, insort
 from functools import wraps, partial
@@ -49,43 +49,21 @@ def is_builtin_attr(attr: str) -> bool:
     return attr.startswith(BUILTIN_NAMESPACES)
 
 
-def is_timestamp(v: Any) -> bool:
+def validator(ctor: Callable[[str], Any], v: Any) -> bool:
+    """True if `v` is a str that `ctor` accepts (raises ValueError otherwise)
+    and whose result is truthy."""
     if not isinstance(v, str):
         return False
     try:
-        datetime.fromisoformat(v)
-        return True
+        return bool(ctor(v))
     except ValueError:
         return False
 
 
-def is_date(v: Any) -> bool:
-    if not isinstance(v, str):
-        return False
-    try:
-        date.fromisoformat(v)
-        return True
-    except ValueError:
-        return False
-
-
-def is_uuid(v: Any) -> bool:
-    if not isinstance(v, str):
-        return False
-    try:
-        uuid.UUID(v)
-        return True
-    except ValueError:
-        return False
-
-
-def is_uri(v: Any) -> bool:
-    if not isinstance(v, str):
-        return False
-    try:
-        return bool(urllib.parse.urlparse(v).scheme)
-    except ValueError:
-        return False
+is_timestamp = partial(validator, datetime.fromisoformat)
+is_date = partial(validator, date.fromisoformat)
+is_uuid = partial(validator, uuid.UUID)
+is_uri = partial(validator, lambda x: bool(urllib.parse.urlparse(x).scheme))
 
 
 def check_type(schema_type: str | None, value: Any) -> None:
