@@ -416,9 +416,21 @@ def cmd_put(store: Store, args: argparse.Namespace) -> int:
 
 
 def cmd_get(store: Store, args: argparse.Namespace) -> int:
+    tokens = list(args.args)
+    if not tokens:
+        if sys.stdin.isatty():
+            print(
+                "error: no entity ids given (pass EIDs or pipe them in)",
+                file=sys.stderr,
+            )
+            return 2
+        tokens = sys.stdin.read().split()
+        if not tokens:
+            print("error: no entity ids given (stdin was empty)", file=sys.stderr)
+            return 2
     if args.as_of is not None:
         store = store.as_of(args.as_of)
-    eids = {store.resolve(tok) for tok in args.args}
+    eids = {store.resolve(tok) for tok in tokens}
     rows = [rec for rec in store.get_active() if rec["e"] in eids]
 
     if args.json:
@@ -509,6 +521,11 @@ def cmd_match(store: Store, args: argparse.Namespace) -> int:
         if value is not None and serialize(rec["v"]) != serialize(value):
             continue
         rows.append(rec)
+
+    if args.list_ids:
+        for eid in sorted({rec["e"] for rec in rows}):
+            print(eid)
+        return 0
 
     if args.json:
         emit_jsonl(rows)
@@ -608,9 +625,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_get.add_argument(
         "args",
-        nargs="+",
+        nargs="*",
         metavar="EID",
-        help="entity ID(s) or :db/ident alias(es)",
+        help="entity ID(s) or :db/ident alias(es); read from stdin when omitted",
     )
 
     p_get.add_argument(
@@ -649,6 +666,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_match.add_argument("--value", "-v", help="filter by value")
     p_match.add_argument(
         "--as-of", type=int, default=None, help="transaction ID upper bound"
+    )
+    p_match.add_argument(
+        "--list-ids",
+        "-l",
+        action="store_true",
+        help="print only the matching entity ids, one per line (for piping to 'get')",
     )
 
     p_match.set_defaults(func=cmd_match)
@@ -727,14 +750,18 @@ HELP_TOPICS = {
       write (an int or an alias string is accepted).
     """,
     "get": """
-    eavy get EID [EID ...]
+    eavy get [EID ...]
 
-    Show all active facts for one or more entities (ids or aliases).
+    Show all active facts for one or more entities (ids or aliases). With no
+    EID arguments, reads entity ids from stdin (whitespace-separated), so you
+    can pipe them in from another command.
 
     Examples:
       eavy get 3
       eavy get person-ada 3     # multiple entities
       eavy get 3 --as-of 5      # view as of transaction 5
+      echo 1 2 3 | eavy get                          # read ids from stdin
+      eavy match :person/study -l | eavy get         # ids from match
 
     Facts are grouped by namespace:
       3:person/
@@ -744,7 +771,7 @@ HELP_TOPICS = {
     --json emits JSONL records. Exit status is 1 when no facts are found.
     """,
     "match": """
-    eavy match [ATTR] [--entity EIDs] [--value VALUE] [--as-of TX]
+    eavy match [ATTR] [--entity EIDs] [--value VALUE] [--as-of TX] [-l]
 
     Match facts by filters. All provided filters are ANDed; an omitted
     filter means no filter on that dimension.
@@ -755,6 +782,11 @@ HELP_TOPICS = {
       eavy match --entity 3,person-ada   # filter by entity (comma-separated)
       eavy match --value Biology         # filter by value
       eavy match :person/name -e person-ada -v "Ada Lovelace"
+
+    -l/--list-ids prints only the matching entity ids, one per line, ready to
+    pipe into `get`:
+
+      eavy match :person/study -l | eavy get
 
     --json emits JSONL records. --compact gives single-line output.
     """,
