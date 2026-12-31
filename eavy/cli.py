@@ -323,7 +323,7 @@ class Store:
             except ValueError:
                 pass
         tok = token.lower()
-        if 0 < len(tok) < 26 and all(c in CROCKFORD_ALPHABET for c in tok):
+        if tok:
             lo = bisect_left(self.eids, tok)
             hi = bisect_left(self.eids, tok + "\uffff")
             matches = self.eids[lo:hi]
