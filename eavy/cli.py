@@ -308,32 +308,29 @@ class Store:
 
     @loaded
     def resolve(self, token: str) -> str:
-        """Resolve an entity token (alias, UUID, full eid, or prefix) to an eid.
+        """Resolve an entity token (alias, full eid, or prefix) to an eid.
 
-        A :db/ident alias resolves to its canonical eid; a standard UUID or a
-        full Crockford eid resolves directly; a unique prefix resolves to the
+        A :db/ident alias resolves to its canonical eid; a full 26-char
+        Crockford eid resolves directly; a unique prefix resolves to the
         matching eid; ambiguous or unknown tokens are rejected.
         """
         eid = self.ident_map.get(token)
         if eid is not None:
             return eid
-        try:
-            return encode_eid(uuid.UUID(token))
-        except ValueError:
-            pass
         if len(token) == 26:
             try:
-                decode_eid(token)
-                return token
+                return encode_eid(decode_eid(token))
             except ValueError:
                 pass
-        lo = bisect_left(self.eids, token)
-        hi = bisect_left(self.eids, token + "\uffff")
-        matches = self.eids[lo:hi]
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
-            raise ValueError(f"ambiguous entity prefix {token!r}")
+        tok = token.lower()
+        if 0 < len(tok) < 26 and all(c in CROCKFORD_ALPHABET for c in tok):
+            lo = bisect_left(self.eids, tok)
+            hi = bisect_left(self.eids, tok + "\uffff")
+            matches = self.eids[lo:hi]
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                raise ValueError(f"ambiguous entity prefix {token!r}")
         raise ValueError(f"unknown entity {token!r}")
 
     @loaded
@@ -805,7 +802,7 @@ HELP_TOPICS = {
     eavy — a Datomic-inspired EAV (entity, attribute, value) store.
 
     A fact is a triplet (entity, attribute, value):
-      entity     UUID/eid (shown as a 6-char prefix), or a :db/ident alias
+      entity     eid (shown as a 6-char prefix), or a :db/ident alias
       attribute  namespaced keyword :namespace/name (e.g. :person/name)
       value      JSON literal or string (refs shown as eid prefixes)
 
@@ -833,7 +830,7 @@ HELP_TOPICS = {
 
     Assert a fact (entity, attribute, value).
 
-      ENTITY  entity eid (6-char prefix or full), UUID, or :db/ident alias
+      ENTITY  entity eid (6-char prefix or full), or :db/ident alias
       ATTR    :namespace/name keyword
       VALUE   JSON literal or string (parsed as JSON when possible)
 
@@ -850,7 +847,7 @@ HELP_TOPICS = {
 
     Refs:
       For :type/ref attributes the value is resolved to an entity id on
-      write (an eid prefix, full eid, UUID, or alias is accepted).
+      write (an eid prefix, full eid, or alias is accepted).
     """,
     "get": """
     eavy get [EID ...]
@@ -943,7 +940,7 @@ HELP_TOPICS = {
       :type/int         integer (booleans are not ints)
       :type/float       int or float (booleans excluded)
       :type/bool        true / false
-      :type/ref         an entity id (eid prefix, full eid, UUID, or alias)
+      :type/ref         an entity id (eid prefix, full eid, or alias)
       :type/timestamp   ISO 8601 datetime string (a trailing "Z" is ok)
       :type/date        ISO 8601 date string (e.g. "2026-12-28")
       :type/uuid        UUID string
@@ -951,7 +948,7 @@ HELP_TOPICS = {
 
     Refs:
       For :type/ref the value is stored as an entity id (a reversed Crockford
-      string); give an eid prefix, full eid, UUID, or alias. The dict form is
+      string); give an eid prefix, full eid, or alias. The dict form is
       not allowed.
 
     Cardinality:
