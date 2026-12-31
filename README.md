@@ -9,8 +9,10 @@ triplets of entity, attribute, and value.
 
 - **Append-only Log**: Every change is recorded as a new transaction
   in a JSONL file.
-- **Entity IDs**: Entities are identified by numeric IDs (`int`).
-  `:db/ident` aliases can be resolved with `get`/`match`
+- **Entity IDs**: Entities are identified by UUIDv7 ids, encoded as
+  Crockford Base32 strings. Human output shows a 6-char prefix; `--json`
+  shows full values (including `tx`).
+- **`:db/ident` aliases** can be resolved with `get`/`match`
   (e.g. `eavy get ada`).
 - **Strict Syntax**: All attributes must follow the `:namespace/name`
   format.
@@ -19,7 +21,6 @@ triplets of entity, attribute, and value.
 - **Schema Enforcement**: Supports type checking and cardinality
   constraints. Schema is just data, stored as `:db/attr`, `:db/type`,
   `:db/cardinality` and `:db/doc` facts.
-
 
 ## Installation
 
@@ -32,21 +33,18 @@ pip install .
 Define schema
 
 ``` shell
-$ eavy new :db/attr :person/name \
-  :db/type :type/str \
-  :db/cardinality :cardinality/one \
-  :db/doc "Full name"
-tx=1 id=1
+$ eavy new :db/attr :person/name :db/type :type/str :db/cardinality :cardinality/one :db/doc "Full name"
+id=a1b2c3
 $ eavy new :db/attr :person/study :db/type :type/str :db/doc "Field of study"
-tx=2 id=2
+id=d4e5f6
 
 $ eavy match
-1:db/
+a1b2c3:db/
   attr=":person/name"
   cardinality=":cardinality/one"
   doc="Full name"
   type=":type/str"
-2:db/
+d4e5f6:db/
   attr=":person/study"
   doc="Field of study"
   type=":type/str"
@@ -56,10 +54,10 @@ Add first record
 
 ``` shell
 $ eavy new :person/name "Rosalind Franklin" :person/study Biolog :person/study Chemistry
-tx=3 id=3
+id=g7h8j9
 
-$ eavy get 3
-3:person/
+$ eavy get g7h8j9
+g7h8j9:person/
   name="Rosalind Franklin"
   study="Biolog"
   study="Chemistry"
@@ -68,35 +66,35 @@ $ eavy get 3
 Fix it
 
 ``` shell
-$ eavy retract 3 :person/study Biolog
-tx=4 - 3 :person/study "Biolog"
+$ eavy retract g7h8j9 :person/study Biolog
+- g7h8j9 :person/study "Biolog"
 
-$ eavy get 3
-3:person/
+$ eavy get g7h8j9
+g7h8j9:person/
   name="Rosalind Franklin"
   study="Chemistry"
 
-$ eavy put 3 :person/study  Biology
-tx=5 + 3 :person/study "Biology"
+$ eavy put g7h8j9 :person/study Biology
++ g7h8j9 :person/study "Biology"
 ```
 
 Add second one
 
 ``` shell
 $ eavy new :person/name "Ada Lovelace" :person/study Programming
-tx=6 id=4
+id=m1n2p3
 ```
 
 Add an alias
 
 ``` shell
-$ eavy put 4 :db/ident ada
-tx=7 + 4 :db/ident "ada"
+$ eavy put m1n2p3 :db/ident ada
++ m1n2p3 :db/ident "ada"
 
 $ eavy get ada
-4:db/
+m1n2p3:db/
   ident="ada"
-4:person/
+m1n2p3:person/
   name="Ada Lovelace"
   study="Programming"
 ```
@@ -105,31 +103,31 @@ List all records
 
 ``` shell
 $ eavy match
-1:db/
+a1b2c3:db/
   attr=":person/name"
   cardinality=":cardinality/one"
   doc="Full name"
   type=":type/str"
-2:db/
+d4e5f6:db/
   attr=":person/study"
   doc="Field of study"
   type=":type/str"
-4:db/
+m1n2p3:db/
   ident="ada"
-3:person/
+g7h8j9:person/
   name="Rosalind Franklin"
   study="Chemistry"
   study="Biology"
-4:person/
+m1n2p3:person/
   name="Ada Lovelace"
   study="Programming"
 ```
 
-Match by entity
+Find by entity
 
 ``` shell
-$ eavy get 3
-3:person/
+$ eavy get g7h8j9
+g7h8j9:person/
   name="Rosalind Franklin"
   study="Chemistry"
   study="Biology"
@@ -138,21 +136,21 @@ $ eavy get 3
 or
 
 ``` shell
-$ eavy match --entity 3
-3:person/
+$ eavy match --entity g7h8j9
+g7h8j9:person/
   name="Rosalind Franklin"
   study="Chemistry"
   study="Biology"
 ```
 
-Match by attr
+Find by attr
 
 ``` shell
 $ eavy match :person/study
-3:person/
+g7h8j9:person/
   study="Chemistry"
   study="Biology"
-4:person/
+m1n2p3:person/
   study="Programming"
 ```
 
@@ -161,13 +159,18 @@ or by value
 
 ``` shell
 $ eavy match --value Programming
-4:person/
+m1n2p3:person/
   study="Programming"
 ```
 
 
 ## Options
 - `-d, --db`: Path to the store file (default: `./.eavy/store.jsonl`, or `EAVY_DB`).
-- `--json`: Output results in machine-readable JSONL format.
+- `--json`: Output results in machine-readable JSONL format (full values, including `tx`).
 - `--compact`: Compact single-line output.
 - `-V, --version`: Show version.
+
+Note: entity ids are UUIDv7 encoded as Crockford Base32. Human output
+shows a 6-char prefix; `--json` shows full values. `--as-of` takes an
+ISO 8601 timestamp. `get` reads ids from stdin when no arguments are
+given, and `match -l` prints matching id prefixes for piping to `get`.

@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import textwrap
+import time
 import urllib.parse
 import uuid
 from collections.abc import Callable, Iterable
@@ -16,7 +17,6 @@ from datetime import date, datetime, timezone
 from bisect import bisect_left, bisect_right, insort
 from functools import wraps, partial
 from itertools import chain
-from math import inf
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +42,95 @@ def parse_value(raw: str) -> Any:
         return json.loads(raw)
     except json.JSONDecodeError:
         return raw
+
+
+# Crockford Base32 + UUIDv7 id encoding
+CROCKFORD_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"
+CROCKFORD_DECODE = {ch: i for i, ch in enumerate(CROCKFORD_ALPHABET)}
+CROCKFORD_DECODE.update({ch.upper(): i for i, ch in enumerate(CROCKFORD_ALPHABET)})
+CROCKFORD_DECODE.update({"O": 0, "o": 0, "I": 1, "i": 1, "L": 1, "l": 1})
+
+
+def uuid7() -> uuid.UUID:
+    """Generate an RFC 9562 UUIDv7 as a uuid.UUID (pre-3.14 stdlib fallback)."""
+    ms = time.time_ns() // 1_000_000
+    rand = bytearray(os.urandom(10))
+    rand[0] = 0x70 | (rand[0] & 0x0F)
+    rand[2] = 0x80 | (rand[2] & 0x3F)
+    return uuid.UUID(bytes=ms.to_bytes(6, "big") + bytes(rand))
+
+
+def to_crockford32(value: int) -> str:
+    """Encode a 128-bit integer as a 26-char lowercase Crockford Base32 string."""
+    if value < 0 or value >= (1 << 128):
+        raise ValueError(f"value must be a 128-bit non-negative int, got {value!r}")
+    chars = ["0"] * 26
+    for i in range(25, -1, -1):
+        chars[i] = CROCKFORD_ALPHABET[value & 0x1F]
+        value >>= 5
+    return "".join(chars)
+
+
+def from_crockford32(token: str) -> uuid.UUID:
+    """Decode a Crockford Base32 UUID string back into a uuid.UUID."""
+    cleaned = token.replace("-", "").strip()
+    if len(cleaned) != 26:
+        raise ValueError(f"expected 26-char Crockford Base32 string, got {token!r}")
+    value = 0
+    for ch in cleaned:
+        digit = CROCKFORD_DECODE.get(ch)
+        if digit is None:
+            raise ValueError(f"invalid Crockford Base32 character {ch!r} in {token!r}")
+        value = (value << 5) | digit
+    if value >= (1 << 128):
+        raise ValueError(f"Crockford Base32 value exceeds 128 bits: {token!r}")
+    return uuid.UUID(int=value)
+
+
+def encode_tx(u: uuid.UUID) -> str:
+    """Encode a UUID as a normal (time-first) Crockford tx string."""
+    return to_crockford32(u.int)
+
+
+def encode_eid(u: uuid.UUID) -> str:
+    """Encode a UUID as a reversed (random-first) Crockford eid string."""
+    return to_crockford32(u.int)[::-1]
+
+
+def decode_eid(s: str) -> uuid.UUID:
+    """Decode a reversed Crockford eid string back into a UUID."""
+    return from_crockford32(s[::-1])
+
+
+def new_tx() -> str:
+    return encode_tx(uuid7())
+
+
+def new_eid() -> str:
+    return encode_eid(uuid7())
+
+
+def tx_boundary_from_iso(iso: str) -> str:
+    """Convert an ISO 8601 timestamp to a tx boundary (Crockford) for --as-of."""
+    s = iso.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    ms = int(dt.timestamp() * 1000)
+    return to_crockford32(((ms + 1) << 80) - 1)
+
+
+def display_value(store: Store, attr: str, value: Any) -> str:
+    """Human-readable value; ref values are shown as a 6-char eid prefix."""
+    if (
+        store is not None
+        and isinstance(value, str)
+        and store.get_schema(attr).get(SCHEMA_TYPE) == ":type/ref"
+    ):
+        return value[:6]
+    return json.dumps(value, ensure_ascii=False)
 
 
 def is_builtin_attr(attr: str) -> bool:
@@ -76,7 +165,7 @@ def check_type(schema_type: str | None, value: Any) -> None:
         ":type/float": lambda v: isinstance(v, (int, float))
         and not isinstance(v, bool),
         ":type/bool": lambda v: isinstance(v, bool),
-        ":type/ref": lambda v: isinstance(v, int) and not isinstance(v, bool),
+        ":type/ref": lambda v: isinstance(v, str) and len(v) == 26,
         ":type/timestamp": is_timestamp,
         ":type/date": is_date,
         ":type/uuid": is_uuid,
@@ -118,14 +207,14 @@ def same_val(rec_a, rec_b):
 class Store:
     """In-memory view of the JSONL log (no @cache)."""
 
-    def __init__(self, db_path: Path, as_of: int | None = None):
+    def __init__(self, db_path: Path, as_of: str | None = None):
         self.db_path = db_path
         self._as_of = as_of  # tx upper bound (None = latest)
         self.records: list[Record] = []  # parsed records
-        self.active: dict[tuple[int, str], list[Record]] = {}  # live triplets
-        self.ident_map: dict[str, int] = {}  # :db/ident -> eid
-        self.max_id: int = 0
-        self.index: list[tuple[str, int]] = []  # sorted (attr, ent) pairs
+        self.active: dict[tuple[str, str], list[Record]] = {}  # live triplets
+        self.ident_map: dict[str, str] = {}  # :db/ident -> eid
+        self.index: list[tuple[str, str]] = []  # sorted (attr, ent) pairs
+        self.eids: list[str] = []  # sorted distinct entity ids (maintained)
         self._loaded = False
 
     def read(self, records: Iterable[Record]) -> None:
@@ -137,12 +226,12 @@ class Store:
         for rec in records:
             if self._as_of is not None and rec["tx"] > self._as_of:
                 break
-            self._track_max_id(rec)
+            e = rec["e"]
+            i = bisect_left(self.eids, e)
+            if i == len(self.eids) or self.eids[i] != e:
+                insort(self.eids, e)
             self.records.append(rec)
             self._apply_active(rec)
-
-    def _track_max_id(self, rec: Record) -> None:
-        self.max_id = max(self.max_id, rec["e"])
 
     def _apply_active(self, rec: Record) -> None:
         key = (rec["e"], rec["a"])
@@ -199,7 +288,7 @@ class Store:
         self._loaded = True
 
     @loaded
-    def as_of(self, tx: int) -> "Store":
+    def as_of(self, tx: str) -> "Store":
         """New Store replaying this instance's records up to `tx` (no re-read)."""
         child = Store(self.db_path, as_of=tx)
         child._loaded = True
@@ -211,41 +300,54 @@ class Store:
         return chain.from_iterable(self.active.values())
 
     @loaded
-    def entities_for(self, attr: str) -> list[int]:
-        """Entity IDs having `attr`, in ascending numeric order."""
-        lo = bisect_left(self.index, (attr, -1))
-        hi = bisect_right(self.index, (attr, inf))
+    def entities_for(self, attr: str) -> list[str]:
+        """Entity IDs having `attr`, in ascending (encoded) order."""
+        lo = bisect_left(self.index, (attr, ""))
+        hi = bisect_right(self.index, (attr, "\uffff"))
         return [eid for _, eid in self.index[lo:hi]]
 
     @loaded
-    def resolve(self, token: str) -> int:
-        """Resolve an entity token to its numeric entity ID.
+    def resolve(self, token: str) -> str:
+        """Resolve an entity token (alias, UUID, full eid, or prefix) to an eid.
 
-        A :db/ident alias resolves to its canonical entity ID, a decimal
-        string resolves to itself, anything else is rejected.
+        A :db/ident alias resolves to its canonical eid; a standard UUID or a
+        full Crockford eid resolves directly; a unique prefix resolves to the
+        matching eid; ambiguous or unknown tokens are rejected.
         """
-
         eid = self.ident_map.get(token)
         if eid is not None:
             return eid
-        if token.isdigit():
-            return int(token)
+        try:
+            return encode_eid(uuid.UUID(token))
+        except ValueError:
+            pass
+        if len(token) == 26:
+            try:
+                decode_eid(token)
+                return token
+            except ValueError:
+                pass
+        lo = bisect_left(self.eids, token)
+        hi = bisect_left(self.eids, token + "\uffff")
+        matches = self.eids[lo:hi]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise ValueError(f"ambiguous entity prefix {token!r}")
         raise ValueError(f"unknown entity {token!r}")
 
     @loaded
     def resolve_ref(self, attr: str, value: Any) -> Any:
-        """Resolve a :type/ref value to an entity ID (int); pass through otherwise."""
+        """Resolve a :type/ref value to an eid string; pass through otherwise."""
         schema = self.get_schema(attr)
         if schema.get(SCHEMA_TYPE) != ":type/ref":
             return value
         if isinstance(value, str):
             return self.resolve(value)
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
         raise ValueError(f"invalid ref value {value!r} for {attr!r}")
 
     @loaded
-    def schema_eid(self, attr: str) -> int | None:
+    def schema_eid(self, attr: str) -> str | None:
         """Entity ID defining `attr`, or None if `attr` has no schema."""
         for eid in self.entities_for(SCHEMA_ATTR):
             for rec in self.active.get((eid, SCHEMA_ATTR), ()):
@@ -254,7 +356,7 @@ class Store:
         return None
 
     @loaded
-    def schema_defs(self, eid: int) -> Record:
+    def schema_defs(self, eid: str) -> Record:
         """Schema definitions (`a` -> `v`) for schema entity `eid`."""
         defs: Record = {}
         for a in ALL_SCHEMA_ATTRS:
@@ -269,14 +371,9 @@ class Store:
         return self.schema_defs(eid) if eid is not None else {}
 
     @loaded
-    def next_id(self, start: int = 1) -> int:
-        """Allocate the next numeric entity ID across the transaction log."""
-        return max(self.max_id, start - 1) + 1
-
-    @loaded
-    def append_batch(self, ops: list[tuple[str, int, str, Any]]) -> list[Record]:
+    def append_batch(self, ops: list[tuple[str, str, str, Any]]) -> list[Record]:
         """Append multiple (+ / -) assertions under a single shared tx ID."""
-        tx = (self.records[-1]["tx"] + 1) if self.records else 1
+        tx = new_tx()
         t = datetime.now(timezone.utc).isoformat()
         entries = [
             {"tx": tx, "op": op, "e": entity, "a": attr, "v": value, "t": t}
@@ -290,8 +387,8 @@ class Store:
         return entries
 
     def validate_triplet(
-        self, entity: int, attr: str, value: Any, ignore_cardinality: bool = False
-    ) -> list[tuple[str, int, str, Any]]:
+        self, entity: str, attr: str, value: Any, ignore_cardinality: bool = False
+    ) -> list[tuple[str, str, str, Any]]:
         """
         Enforce schema type and cardinality constraints.
         Returns a list of required retractions.
@@ -331,15 +428,15 @@ def fact_group_order(item):
     return (ns, eid)
 
 
-def emit_facts(rows: list[Record], compact=False) -> None:
-    """Print facts grouped by (namespace, entity): '<eid>:<ns>/  key=value ...'.
+def emit_facts(rows: list[Record], compact=False, store=None) -> None:
+    """Print facts grouped by (namespace, entity): '<eid-prefix>:<ns>/  key=value ...'.
 
     The namespace and key come from each row's attribute (':person/age' ->
     ns='person', key='age'); the leading ':' is dropped. Entities have no kind
     of their own, so a multi-namespace entity is split into one line per
-    namespace.
+    namespace. `eid` is shown as a 6-char prefix and ref values as prefixes.
     """
-    groups: dict[tuple[str, str], list[tuple[str, Any]]] = {}
+    groups: dict[tuple[str, str], list[tuple[str, Any, str]]] = {}
     for rec in rows:
         a = rec["a"]
         if a.startswith(":") and "/" in a:
@@ -347,14 +444,14 @@ def emit_facts(rows: list[Record], compact=False) -> None:
             ns = ns.lstrip(":")
         else:
             ns, name = "", a
-        groups.setdefault((ns, rec["e"]), []).append((name, rec["v"]))
+        groups.setdefault((ns, rec["e"]), []).append((name, rec["v"], a))
 
     sep = "  " if compact else "\n  "
     for (ns, eid), items in sorted(groups.items(), key=fact_group_order):
-        ref = f"{eid}:{ns}/" if ns else str(eid)
+        ref = f"{eid[:6]}:{ns}/" if ns else eid[:6]
         pairs = sep.join(
-            f"{k}={json.dumps(v, ensure_ascii=False)}"
-            for k, v in sorted(items, key=lambda kv: kv[0])
+            f"{k}={display_value(store, a, v)}"
+            for k, v, a in sorted(items, key=lambda kv: kv[0])
         )
         print(f"{ref}{sep}{pairs}")
 
@@ -397,9 +494,8 @@ def cmd_put(store: Store, args: argparse.Namespace) -> int:
     # No-op: the exact value is already active for this (entity, attr)
     current = store.active.get((entity, attr), [])
     if any(serialize(value) == serialize(rec["v"]) for rec in current):
-        tx = store.records[-1]["tx"] if store.records else 0
         if not args.json:
-            print(f"tx={tx} (no-op: value already present)")
+            print("(no-op: value already present)")
         return 0
 
     ops = retractions + [("+", entity, attr, value)]
@@ -411,7 +507,8 @@ def cmd_put(store: Store, args: argparse.Namespace) -> int:
     if args.json:
         emit_jsonl([entry])
     else:
-        print(f"tx={entry['tx']} + {entry['e']} {entry['a']} {json.dumps(entry['v'])}")
+        eid = entry["e"][:6]
+        print(f"+ {eid} {entry['a']} {display_value(store, entry['a'], entry['v'])}")
     return 0
 
 
@@ -428,9 +525,9 @@ def cmd_get(store: Store, args: argparse.Namespace) -> int:
         if not tokens:
             print("error: no entity ids given (stdin was empty)", file=sys.stderr)
             return 2
-    if args.as_of is not None:
-        store = store.as_of(args.as_of)
     eids = {store.resolve(tok) for tok in tokens}
+    if args.as_of is not None:
+        store = store.as_of(tx_boundary_from_iso(args.as_of))
     rows = [rec for rec in store.get_active() if rec["e"] in eids]
 
     if args.json:
@@ -438,7 +535,7 @@ def cmd_get(store: Store, args: argparse.Namespace) -> int:
         return 0
     if not rows:
         return 1
-    emit_facts(rows, args.compact)
+    emit_facts(rows, args.compact, store)
     return 0
 
 
@@ -487,15 +584,14 @@ def cmd_retract(store: Store, args: argparse.Namespace) -> int:
         emit_jsonl(entries)
     else:
         for entry in entries:
+            eid = entry["e"][:6]
             print(
-                f"tx={entry['tx']} - {entry['e']} {entry['a']} {json.dumps(entry['v'])}"
+                f"- {eid} {entry['a']} {display_value(store, entry['a'], entry['v'])}"
             )
     return 0
 
 
 def cmd_match(store: Store, args: argparse.Namespace) -> int:
-    if args.as_of is not None:
-        store = store.as_of(args.as_of)
     attr = args.attr
     eids = None
     if args.entity is not None:
@@ -503,6 +599,13 @@ def cmd_match(store: Store, args: argparse.Namespace) -> int:
     value = None
     if args.value is not None:
         value = parse_value(args.value)
+        if attr is not None:
+            try:
+                value = store.resolve_ref(attr, value)
+            except ValueError:
+                pass
+    if args.as_of is not None:
+        store = store.as_of(tx_boundary_from_iso(args.as_of))
 
     if attr is not None:
         candidate_eids = store.entities_for(attr)
@@ -524,18 +627,18 @@ def cmd_match(store: Store, args: argparse.Namespace) -> int:
 
     if args.list_ids:
         for eid in sorted({rec["e"] for rec in rows}):
-            print(eid)
+            print(eid[:6])
         return 0
 
     if args.json:
         emit_jsonl(rows)
     else:
-        emit_facts(rows, args.compact)
+        emit_facts(rows, args.compact, store)
     return 0
 
 
 def cmd_new(store: Store, args: argparse.Namespace) -> int:
-    eid = store.next_id(start=args.start_id)
+    eid = new_eid()
     pairs = args.pairs
 
     if len(pairs) % 2 != 0:
@@ -580,11 +683,10 @@ def cmd_new(store: Store, args: argparse.Namespace) -> int:
         ops.append(("+", eid, attr, value))
 
     entries = store.append_batch(ops)
-    tx = entries[0]["tx"]
     if args.json:
         emit_jsonl(entries)
     else:
-        print(f"tx={tx} id={eid}")
+        print(f"id={eid[:6]}")
     return 0
 
 
@@ -631,7 +733,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_get.add_argument(
-        "--as-of", type=int, default=None, help="transaction ID upper bound"
+        "--as-of", type=str, default=None, help="ISO 8601 timestamp upper bound"
     )
 
     p_get.set_defaults(func=cmd_get)
@@ -665,7 +767,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_match.add_argument("--value", "-v", help="filter by value")
     p_match.add_argument(
-        "--as-of", type=int, default=None, help="transaction ID upper bound"
+        "--as-of", type=str, default=None, help="ISO 8601 timestamp upper bound"
     )
     p_match.add_argument(
         "--list-ids",
@@ -685,9 +787,6 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="ATTR VALUE",
         help="attr/value pairs (alternating attribute and value); put options before the pairs",
     )
-    p_new.add_argument(
-        "--start-id", type=int, default=1, help="minimum numeric ID when DB is empty"
-    )
     p_new.set_defaults(func=cmd_new)
 
     p_help = sub.add_parser("help", help="Show usage, concepts and topic help")
@@ -706,18 +805,22 @@ HELP_TOPICS = {
     eavy — a Datomic-inspired EAV (entity, attribute, value) store.
 
     A fact is a triplet (entity, attribute, value):
-      entity     numeric id, or a :db/ident alias (e.g. "person-ada")
+      entity     UUID/eid (shown as a 6-char prefix), or a :db/ident alias
       attribute  namespaced keyword :namespace/name (e.g. :person/name)
-      value      JSON literal or string
+      value      JSON literal or string (refs shown as eid prefixes)
 
     Concepts:
       append-only log   every change is appended as transactions to a JSONL file
       schema as data    attributes are defined by entities holding :db/* facts
       cardinality       :cardinality/one keeps a single value per attribute
-      idents            :db/ident aliases resolve to numeric entity ids
+      idents            :db/ident aliases resolve to entity ids
 
     Built-in :db/ attributes are writable without a schema; every other
     attribute must have a schema first.
+
+    Entities and transactions use UUIDv7 encoded as Crockford Base32. Human
+    output shows a 6-char entity prefix; --json shows full values (including
+    tx). --as-of takes an ISO 8601 timestamp.
 
     Sub-topics (eavy help <topic>):
       put, get, match, new, retract   the commands
@@ -730,24 +833,24 @@ HELP_TOPICS = {
 
     Assert a fact (entity, attribute, value).
 
-      ENTITY  entity id or :db/ident alias (e.g. 3 or "person-ada")
+      ENTITY  entity eid (6-char prefix or full), UUID, or :db/ident alias
       ATTR    :namespace/name keyword
       VALUE   JSON literal or string (parsed as JSON when possible)
 
     Examples:
-      eavy put 3 :person/name "Rosalind Franklin"
-      eavy put 3 :person/study Biology
+      eavy put a1b2c3 :person/name "Rosalind Franklin"
+      eavy put a1b2c3 :person/study Biology
       eavy put person-ada :person/name "Ada Lovelace"   # alias resolves to its entity id
 
     Cardinality:
       With :cardinality/one, putting a different value retracts the previous
       value in the same transaction, so only one value remains.
-        eavy put 3 :person/name "R. Franklin"   # the old value is retracted
+        eavy put a1b2c3 :person/name "R. Franklin"   # the old value is retracted
       Putting the exact same value again is a no-op (nothing is appended).
 
     Refs:
       For :type/ref attributes the value is resolved to an entity id on
-      write (an int or an alias string is accepted).
+      write (an eid prefix, full eid, UUID, or alias is accepted).
     """,
     "get": """
     eavy get [EID ...]
@@ -757,21 +860,22 @@ HELP_TOPICS = {
     can pipe them in from another command.
 
     Examples:
-      eavy get 3
-      eavy get person-ada 3     # multiple entities
-      eavy get 3 --as-of 5      # view as of transaction 5
-      echo 1 2 3 | eavy get                          # read ids from stdin
+      eavy get a1b2c3
+      eavy get person-ada a1b2c3   # multiple entities
+      eavy get a1b2c3 --as-of 2026-12-31T12:00:00Z   # view as of a time
+      echo a1b2c3 d4e5f6 | eavy get                  # read ids from stdin
       eavy match :person/study -l | eavy get         # ids from match
 
-    Facts are grouped by namespace:
-      3:person/
+    Facts are grouped by namespace (entity shown as a 6-char prefix):
+      a1b2c3:person/
         name="Rosalind Franklin"
         study="Biology"
 
-    --json emits JSONL records. Exit status is 1 when no facts are found.
+    --json emits JSONL records with full values. Exit status is 1 when no
+    facts are found.
     """,
     "match": """
-    eavy match [ATTR] [--entity EIDs] [--value VALUE] [--as-of TX] [-l]
+    eavy match [ATTR] [--entity EIDs] [--value VALUE] [--as-of ISO8601] [-l]
 
     Match facts by filters. All provided filters are ANDed; an omitted
     filter means no filter on that dimension.
@@ -779,19 +883,20 @@ HELP_TOPICS = {
     Examples:
       eavy match                         # everything
       eavy match :person/study           # filter by attribute
-      eavy match --entity 3,person-ada   # filter by entity (comma-separated)
+      eavy match --entity a1b2c3,person-ada   # filter by entity (comma-separated)
       eavy match --value Biology         # filter by value
       eavy match :person/name -e person-ada -v "Ada Lovelace"
 
-    -l/--list-ids prints only the matching entity ids, one per line, ready to
-    pipe into `get`:
+    -l/--list-ids prints only the matching entity ids (6-char prefixes), one
+    per line, ready to pipe into `get`:
 
       eavy match :person/study -l | eavy get
 
-    --json emits JSONL records. --compact gives single-line output.
+    --as-of takes an ISO 8601 timestamp. --json emits JSONL records with full
+    values. --compact gives single-line output.
     """,
     "new": """
-    eavy new ATTR VALUE [ATTR VALUE ...] [--start-id N]
+    eavy new ATTR VALUE [ATTR VALUE ...]
 
     Allocate a new entity id and assert initial facts as attr/value pairs.
 
@@ -806,7 +911,7 @@ HELP_TOPICS = {
       With :cardinality/one, giving multiple different values for the same
       attribute in one `new` call is rejected.
 
-    Prints: tx=<n> id=<new-eid>.
+    Prints: id=<6-char prefix> (use --json for the full id).
     """,
     "retract": """
     eavy retract ENTITY [ATTR [VALUE]]
@@ -814,12 +919,12 @@ HELP_TOPICS = {
     Retract facts (remove assertions).
 
     Examples:
-      eavy retract 3 :person/study Biology   # one specific fact
-      eavy retract 3 :person/study           # all values of that attribute
-      eavy retract 3                         # all facts of that entity
+      eavy retract a1b2c3 :person/study Biology   # one specific fact
+      eavy retract a1b2c3 :person/study           # all values of that attribute
+      eavy retract a1b2c3                         # all facts of that entity
 
     Refs resolve by alias too:
-      eavy retract 3 :person/fan-of person-ada
+      eavy retract a1b2c3 :person/fan-of person-ada
     """,
     "schema": """
     Schemas are entities that hold :db/* facts.
@@ -838,16 +943,16 @@ HELP_TOPICS = {
       :type/int         integer (booleans are not ints)
       :type/float       int or float (booleans excluded)
       :type/bool        true / false
-      :type/ref         an entity id (int or :db/ident alias)
+      :type/ref         an entity id (eid prefix, full eid, UUID, or alias)
       :type/timestamp   ISO 8601 datetime string (a trailing "Z" is ok)
       :type/date        ISO 8601 date string (e.g. "2026-12-28")
       :type/uuid        UUID string
       :type/uri         URI string with a scheme (e.g. "https://example.com")
 
     Refs:
-      For :type/ref the value is stored as a numeric entity id. Give an int
-      or an alias string; the alias is resolved to its id on write. The
-      dict form is not allowed.
+      For :type/ref the value is stored as an entity id (a reversed Crockford
+      string); give an eid prefix, full eid, UUID, or alias. The dict form is
+      not allowed.
 
     Cardinality:
       :cardinality/one    a single value; putting a new value retracts the old
@@ -857,8 +962,9 @@ HELP_TOPICS = {
     "advanced": """
     Advanced: JSON output, redirection, subsets and snapshots.
 
-    eavy writes machine-readable JSONL with --json. Redirect it to build a
-    new database from the active facts (schema, idents and data included):
+    eavy writes machine-readable JSONL with --json (full values, including
+    tx). Redirect it to build a new database from the active facts (schema,
+    idents and data included):
 
       eavy --json match > fresh.jsonl
       eavy -d fresh.jsonl match          # read from the new file
@@ -866,12 +972,12 @@ HELP_TOPICS = {
     Build a subset by filtering before redirecting:
 
       eavy --json match :person/name > names.jsonl
-      eavy --json match -e 3,4 > two-entities.jsonl
+      eavy --json match -e a1b2c3,d4e5f6 > two-entities.jsonl
 
-    Materialise a snapshot as of a transaction id with --as-of:
+    Materialise a snapshot as of a time with --as-of (ISO 8601):
 
-      eavy --json match --as-of 5 > snapshot-at-5.jsonl
-      eavy get 3 --as-of 5                       # view without redirecting
+      eavy --json match --as-of 2026-12-31T12:00:00Z > snapshot.jsonl
+      eavy get a1b2c3 --as-of 2026-12-31T12:00:00Z   # view without redirecting
 
     Note: global flags such as --json go before the subcommand
     (e.g. `eavy --json match`, not `eavy match --json`).
